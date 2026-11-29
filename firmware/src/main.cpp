@@ -57,7 +57,8 @@
 #define TFT_ANALOG_CLOCK_SCREENSAVER 0
 #endif
 
-static constexpr uint32_t POLL_INTERVAL_MS = 30000;
+static constexpr uint32_t POLL_INTERVAL_LIVE_MS = 5000;
+static constexpr uint32_t POLL_INTERVAL_OTHER_MS = 30000;
 static constexpr uint32_t IDLE_CLOCK_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 // V hodinovém spořiči je podsvit hlavní odběr; live obrazovka se vždy vrátí na uživatelský jas.
 // Hodinový spořič zůstává úspornější než live obrazovka, ale při 60 % je dobře čitelný i přes den.
@@ -114,6 +115,8 @@ struct MatchData {
   String liveEventCode;
   String penaltyIndicator;
   String penaltyText;
+  String penaltyState;
+  String penaltyPlayer;
   String statusText = "25.10. 17:30";
   String competition;
   int scoreHome = 0;
@@ -648,6 +651,7 @@ void drawGame() {
       drawUtf8Centered("NÁSLEDUJE", 77, ILI9341_LIGHTGREY);
     }
   }
+  if (live && !match.statusText.isEmpty()) drawAsciiCentered(match.statusText, 77, 2, ILI9341_CYAN);
   drawTeamLogo(45, 92, match.homeLogo, match.homeCode, screen == HOCKEY ? LIME : LIT_RED);
   drawTeamLogo(215, 92, match.awayLogo, match.awayCode, ILI9341_WHITE);
   if (live || finished) {
@@ -665,7 +669,15 @@ void drawGame() {
   const uint16_t bottomColor = live && !bottomText.isEmpty()
       ? (match.liveEventCode == "LIT" || bottomText.indexOf("LIT") >= 0 ? LIME : ILI9341_ORANGE)
       : ILI9341_CYAN;
-  if (!bottomText.isEmpty()) {
+  if (live) {
+    if (!match.penaltyState.isEmpty()) {
+      drawUtf8Centered(match.penaltyState.c_str(), 214, ILI9341_ORANGE);
+      if (!match.penaltyPlayer.isEmpty()) drawUtf8Centered(match.penaltyPlayer.c_str(), 234, ILI9341_WHITE);
+    } else if (!bottomText.isEmpty()) {
+      const uint8_t bottomTextSize = periodBreak && bottomText.length() > 24 ? 1 : (bottomText.length() > 28 ? 1 : 2);
+      drawAsciiCentered(bottomText, 216, bottomTextSize, bottomColor);
+    }
+  } else if (!bottomText.isEmpty()) {
     const uint8_t bottomTextSize = periodBreak && bottomText.length() > 24 ? 1 : 2;
     drawAsciiCentered(bottomText, 202, bottomTextSize, bottomColor);
   }
@@ -835,7 +847,8 @@ void checkRemoteFirmwareUpdate() {
 String visibleMatchKey() {
   return match.state + "|" + match.competition + "|" + match.homeCode + "|" + match.awayCode + "|" +
       match.homeLogo + "|" + match.awayLogo + "|" + match.statusText + "|" + match.liveEvent + "|" +
-      match.liveEventCode + "|" + match.penaltyIndicator + "|" + match.penaltyText + "|" + String(match.scoreHome) + "|" + String(match.scoreAway) + "|" + String(match.tablePosition);
+      match.liveEventCode + "|" + match.penaltyIndicator + "|" + match.penaltyText + "|" +
+      match.penaltyState + "|" + match.penaltyPlayer + "|" + String(match.scoreHome) + "|" + String(match.scoreAway) + "|" + String(match.tablePosition);
 }
 
 void fetchSelectedSport() {
@@ -866,6 +879,8 @@ void fetchSelectedSport() {
   match.liveEventCode = doc["live_event_code"] | "";
   match.penaltyIndicator = doc["penalty_indicator"] | "";
   match.penaltyText = doc["penalty_text"] | "";
+  match.penaltyState = doc["penalty_state"] | "";
+  match.penaltyPlayer = doc["penalty_player"] | "";
   match.statusText = doc["status_text"] | "";
   if (match.statusText.isEmpty()) match.statusText = "TERMIN CEKA";
   match.scoreHome = doc["score_home"] | 0;
@@ -1004,7 +1019,8 @@ void loop() {
       sntp_restart();
       checkRemoteFirmwareUpdate();
     }
-    if (screen != HOME && millis() - lastPoll >= POLL_INTERVAL_MS) {
+    const uint32_t pollInterval = match.state == "live" ? POLL_INTERVAL_LIVE_MS : POLL_INTERVAL_OTHER_MS;
+    if (screen != HOME && millis() - lastPoll >= pollInterval) {
       lastPoll = millis();
       fetchSelectedSport();
     }

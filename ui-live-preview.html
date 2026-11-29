@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="cs">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Litvínov TFT – náhled živého stavu</title>
+<style>
+  *{box-sizing:border-box}
+  body{margin:12px;background:#101419;color:#eef4ff;font-family:Arial,sans-serif}
+  .scale{width:664px;height:504px;transform:scale(.75);transform-origin:top left;margin-bottom:-126px}
+  .device{box-sizing:content-box;width:640px;height:480px;background:#05080d;border:12px solid #20262e;border-radius:22px;overflow:hidden;position:relative;box-shadow:0 16px 60px #000}
+  .top{height:56px;background:#1082;border-bottom:2px solid #29a5;display:grid;grid-template-columns:1fr 1fr 1fr;align-items:center;padding:0 18px;font-size:20px;font-weight:700;letter-spacing:.04em}
+  .clock{justify-self:center;font-weight:500;letter-spacing:.02em}.wifi{justify-self:end;color:#64df7c}
+  .match{height:330px;position:relative}
+  .game-clock{position:absolute;top:26px;width:100%;text-align:center;color:#00e5ff;font-size:28px;font-weight:bold;letter-spacing:.1em}
+  .logo{position:absolute;top:120px;width:120px;height:120px;object-fit:contain}
+  .home{left:90px}.away{right:90px}
+  .score{position:absolute;top:144px;left:50%;transform:translateX(-50%);font-size:56px;color:#ffe34a;font-weight:bold}
+  .divider{position:absolute;top:386px;left:28px;right:28px;border-top:2px solid #29a5}
+  .state{position:absolute;top:406px;width:100%;text-align:center;color:#ff9d38;font-size:24px;font-weight:bold}
+  .player{position:absolute;top:438px;width:100%;text-align:center;color:#eef4ff;font-size:21px}
+</style>
+</head>
+<body>
+<div class="scale">
+  <div class="device" role="img" aria-label="22:29; pouze loga Mountfield HK a Litvínova; Litvínov oslabení 4:5; Petr Koblasa – 2 minuty">
+    <header class="top"><span>LIT · 5.</span><span class="clock">17:21</span><span class="wifi">▂▄▆█</span></header>
+    <main class="match">
+      <div class="game-clock">22:29</div>
+      <img class="logo home" src="firmware/data/logos/hockey/HKR.png" alt="Logo Mountfield HK">
+      <div class="score">1:0</div>
+      <img class="logo away" src="firmware/data/logos/hockey/LIT.png" alt="Logo HC VERVA Litvínov">
+    </main>
+    <div class="divider"></div>
+    <div class="state">LITVÍNOV OSLABENÍ 4:5</div>
+    <div class="player">Petr Koblasa – 2 min.</div>
+  </div>
+</div>
+</body>
+</html>
