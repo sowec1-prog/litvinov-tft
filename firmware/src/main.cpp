@@ -118,6 +118,7 @@ struct MatchData {
   String penaltyState;
   String penaltyPlayer;
   String statusText = "25.10. 17:30";
+  String periodText;
   String competition;
   int scoreHome = 0;
   int scoreAway = 0;
@@ -651,6 +652,8 @@ void drawGame() {
       drawUtf8Centered("NÁSLEDUJE", 77, ILI9341_LIGHTGREY);
     }
   }
+  if (screen == HOCKEY && live && !match.periodText.isEmpty())
+    drawUtf8Centered(match.periodText.c_str(), 70, ILI9341_LIGHTGREY);
   if (live && !match.statusText.isEmpty()) drawAsciiCentered(match.statusText, 77, 2, ILI9341_CYAN);
   drawTeamLogo(45, 92, match.homeLogo, match.homeCode, screen == HOCKEY ? LIME : LIT_RED);
   drawTeamLogo(215, 92, match.awayLogo, match.awayCode, ILI9341_WHITE);
@@ -846,7 +849,7 @@ void checkRemoteFirmwareUpdate() {
 
 String visibleMatchKey() {
   return match.state + "|" + match.competition + "|" + match.homeCode + "|" + match.awayCode + "|" +
-      match.homeLogo + "|" + match.awayLogo + "|" + match.statusText + "|" + match.liveEvent + "|" +
+      match.homeLogo + "|" + match.awayLogo + "|" + match.statusText + "|" + match.periodText + "|" + match.liveEvent + "|" +
       match.liveEventCode + "|" + match.penaltyIndicator + "|" + match.penaltyText + "|" +
       match.penaltyState + "|" + match.penaltyPlayer + "|" + String(match.scoreHome) + "|" + String(match.scoreAway) + "|" + String(match.tablePosition);
 }
@@ -883,6 +886,7 @@ void fetchSelectedSport() {
   match.penaltyPlayer = doc["penalty_player"] | "";
   match.statusText = doc["status_text"] | "";
   if (match.statusText.isEmpty()) match.statusText = "TERMIN CEKA";
+  match.periodText = doc["period_text"] | "";
   match.scoreHome = doc["score_home"] | 0;
   match.scoreAway = doc["score_away"] | 0;
   match.tablePosition = doc["table_position"] | 0;
