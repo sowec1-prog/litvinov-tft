@@ -25,6 +25,7 @@
 #include "competition_logos.h"
 #include "remote_ota_ca.h"
 #include "config.h"
+#include "worker_clock_saver.h"
 
 #ifndef TFT_SETUP_AP_SSID
 #define TFT_SETUP_AP_SSID "Litvinov-TFT-Setup"
@@ -53,8 +54,8 @@
 #ifndef TFT_FIRMWARE_VERSION
 #define TFT_FIRMWARE_VERSION "1.3.0"
 #endif
-#ifndef TFT_ANALOG_CLOCK_SCREENSAVER
-#define TFT_ANALOG_CLOCK_SCREENSAVER 0
+#ifndef TFT_WORKER_CLOCK_SCREENSAVER
+#define TFT_WORKER_CLOCK_SCREENSAVER 0
 #endif
 
 static constexpr uint32_t POLL_INTERVAL_LIVE_MS = 5000;
@@ -156,12 +157,8 @@ uint32_t lastPoll = 0;
 uint32_t lastRemoteUpdateCheck = 0;
 uint32_t lastTouch = 0;
 uint32_t lastUserActivity = 0;
-uint32_t lastClockRedraw = 0;
-bool analogClockActive = false;
-bool analogClockFrameDrawn = false;
-bool analogClockHandsDrawn = false;
-int previousHourHandX = 0, previousHourHandY = 0;
-int previousMinuteHandX = 0, previousMinuteHandY = 0;
+uint32_t lastClockFrameAt = 0;
+bool clockSaverActive = false;
 bool gameFrameDrawn = false;
 bool needsRedraw = true;
 bool otaReady = false;
@@ -204,7 +201,7 @@ void writeBacklight(uint8_t percent) {
 
 void setBrightness(uint8_t percent) {
   brightness = constrain(percent, 20, 100);
-  if (!analogClockActive && !bootBacklightRampActive) writeBacklight(brightness);
+  if (!clockSaverActive && !bootBacklightRampActive) writeBacklight(brightness);
 }
 
 void updateBootBacklightRamp() {
@@ -401,8 +398,8 @@ bool liveMatchScreenActive() {
   return screen != HOME && match.state == "live";
 }
 
-bool shouldShowAnalogClock() {
-#if TFT_ANALOG_CLOCK_SCREENSAVER
+bool shouldShowClockSaver() {
+#if TFT_WORKER_CLOCK_SCREENSAVER
   return !wifiSetupPortalActive && !preMatchMonitoring && !liveMatchScreenActive() &&
       millis() - lastUserActivity >= IDLE_CLOCK_TIMEOUT_MS;
 #else
@@ -410,49 +407,10 @@ bool shouldShowAnalogClock() {
 #endif
 }
 
-void drawAnalogClock() {
-  constexpr int cx = 160;
-  constexpr int cy = 130;
-  constexpr int radius = 88;
-  if (!analogClockFrameDrawn) {
-    tft.fillScreen(BACKGROUND);
-    tft.setTextSize(2);
-    tft.setTextColor(LIT_RED);
-    tft.setCursor(12, 12);
-    tft.print("SPARTA PRAHA");
-    drawWifiIcon();
-    tft.drawCircle(cx, cy, radius, ILI9341_LIGHTGREY);
-    tft.drawCircle(cx, cy, radius - 1, ILI9341_LIGHTGREY);
-    analogClockFrameDrawn = true;
-  }
-
-  struct tm timeinfo;
-  if (!getLocalTime(&timeinfo, 5)) {
-    if (!analogClockHandsDrawn) drawAsciiCentered("CEKAM NA CAS", 108, 2, ILI9341_LIGHTGREY);
-    return;
-  }
-
-  // Odmazávají se pouze minulé hodinové a minutové ručičky.
-  if (analogClockHandsDrawn) {
-    tft.drawLine(cx, cy, previousHourHandX, previousHourHandY, BACKGROUND);
-    tft.drawLine(cx, cy, previousMinuteHandX, previousMinuteHandY, BACKGROUND);
-    tft.fillCircle(cx, cy, 5, BACKGROUND);
-  } else {
-    char date[22];
-    strftime(date, sizeof(date), "%d.%m.%Y", &timeinfo);
-    drawAsciiCentered(date, 224, 1, ILI9341_LIGHTGREY);
-  }
-
-  const float minuteAngle = (timeinfo.tm_min * 6 - 90) * DEG_TO_RAD;
-  const float hourAngle = (((timeinfo.tm_hour % 12) + timeinfo.tm_min / 60.0f) * 30 - 90) * DEG_TO_RAD;
-  previousHourHandX = cx + cosf(hourAngle) * 43;
-  previousHourHandY = cy + sinf(hourAngle) * 43;
-  previousMinuteHandX = cx + cosf(minuteAngle) * 66;
-  previousMinuteHandY = cy + sinf(minuteAngle) * 66;
-  tft.drawLine(cx, cy, previousHourHandX, previousHourHandY, LIT_RED);
-  tft.drawLine(cx, cy, previousMinuteHandX, previousMinuteHandY, ILI9341_WHITE);
-  tft.fillCircle(cx, cy, 5, LIT_RED);
-  analogClockHandsDrawn = true;
+void drawWorkerClockSaver() {
+  struct tm timeinfo = {};
+  const bool timeValid = getLocalTime(&timeinfo, 5);
+  worker_clock_saver::draw(tft, timeValid ? &timeinfo : nullptr, timeValid, millis());
 }
 
 void drawWifiIcon() {
@@ -702,7 +660,7 @@ void drawWifiSetupInstructions() {
 
 void drawScreen() {
   if (wifiSetupPortalActive) drawWifiSetupInstructions();
-  else if (analogClockActive) drawAnalogClock();
+  else if (clockSaverActive) drawWorkerClockSaver();
   else if (screen == HOME) drawHome();
   else drawGame();
   needsRedraw = false;
@@ -945,10 +903,9 @@ void handleTouch() {
   lastUserActivity = lastTouch;
   Serial.printf("Touch x=%d y=%d\n", x, y);
 
-  if (analogClockActive) {
-    analogClockActive = false;
-    analogClockFrameDrawn = false;
-    analogClockHandsDrawn = false;
+  if (clockSaverActive) {
+    clockSaverActive = false;
+    worker_clock_saver::reset();
     gameFrameDrawn = false;
     needsRedraw = true;
     return;
@@ -1014,7 +971,7 @@ void loop() {
   updateBootBacklightRamp();
   updateGoalLed();
   handleTouch();
-  if (!analogClockActive) handleWifiSetup();
+  if (!clockSaverActive) handleWifiSetup();
   if (WiFi.status() == WL_CONNECTED) {
     if (!otaReady) startOta();
     if (otaReady) ArduinoOTA.handle();
@@ -1041,34 +998,32 @@ void loop() {
       needsRedraw = true;
     }
   }
-  if (analogClockActive && matchWakeWindowActive()) {
+  if (clockSaverActive && matchWakeWindowActive()) {
     preMatchMonitoring = true;
-    analogClockActive = false;
-    analogClockFrameDrawn = false;
-    analogClockHandsDrawn = false;
+    clockSaverActive = false;
+    worker_clock_saver::reset();
     gameFrameDrawn = false;
     needsRedraw = true;
     resumeWifiAfterClock();
   }
-  const bool shouldUseClock = shouldShowAnalogClock();
-  if (shouldUseClock != analogClockActive) {
-    analogClockActive = shouldUseClock;
-    analogClockFrameDrawn = false;
-    analogClockHandsDrawn = false;
-    writeBacklight(analogClockActive ? CLOCK_SAVER_BRIGHTNESS : brightness);
-    if (analogClockActive) pauseWifiForClock();
+  const bool shouldUseClock = shouldShowClockSaver();
+  if (shouldUseClock != clockSaverActive) {
+    clockSaverActive = shouldUseClock;
+    worker_clock_saver::reset();
+    writeBacklight(clockSaverActive ? CLOCK_SAVER_BRIGHTNESS : brightness);
+    if (clockSaverActive) pauseWifiForClock();
     else {
       resumeWifiAfterClock();
       if (screen != HOME) gameFrameDrawn = false;
     }
-    lastClockRedraw = 0;
+    lastClockFrameAt = 0;
     needsRedraw = true;
   }
-  if (analogClockActive && millis() - lastClockRedraw >= 60000UL) {
-    lastClockRedraw = millis();
+  if (clockSaverActive && millis() - lastClockFrameAt >= worker_clock_saver::kFrameIntervalMs) {
+    lastClockFrameAt = millis();
     needsRedraw = true;
   }
-  if (!wifiSetupPortalActive && !analogClockActive && screen != HOME && millis() - lastTopBarClockCheck >= 1000) {
+  if (!wifiSetupPortalActive && !clockSaverActive && screen != HOME && millis() - lastTopBarClockCheck >= 1000) {
     lastTopBarClockCheck = millis();
     if (clockText() != lastTopBarClock) drawTopBar();
   }

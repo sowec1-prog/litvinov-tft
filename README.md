@@ -42,9 +42,11 @@ Firmware po prvním připojení Wi-Fi a potom jednou za 24 hodin načte manifest
 - Router neotevírá žádný příchozí port. TFT pouze samo navazuje odchozí HTTPS spojení, takže může být v jiné domácnosti či zemi.
 - První instalace této funkce zůstává přes USB nebo lokální ArduinoOTA. Poté lze nové verze nasazovat vzdáleně.
 
-## Sparta: analogový spořič
+## Sparta: spořič hodin s dělníkem
 
-Pouze profil `sparta` po pěti minutách bez dotyku zobrazí design **A — Klasické Sparta hodiny**: tmavý ciferník, červená hodinová a bílá minutová ručička. V hodinovém režimu zůstává displej zapnutý na 8% jasu, ale Wi‑Fi rádio je vypnuté; hodiny se překreslí jednou za minutu. Dotyk hodiny ukončí a obnoví běžnou obrazovku i Wi‑Fi. Deset minut před uloženým termínem zápasu se Wi‑Fi zapne sama a sleduje data; při live se nikdy nevypíná. Profil `slavia` se nemění.
+Pouze profil `sparta` po pěti minutách bez dotyku nahradí běžnou obrazovku spořičem `HH:MM` se sedmisegmentovými číslicemi a dělníkem v logické velikosti `20 × 20 px`. Dělník chodí po spodní hraně, vyndá nepotřebný segment z číslice a odnese jej do bedýnky; nový segment si z bedýnky vezme, donese k číslici a namontuje. Mění pouze segmenty, které se při změně minuty opravdu změnily; ostatní zůstávají rozsvícené a mezi segmenty zůstává tmavá mezera. Spořič neobsahuje počasí, draka ani jiné scény.
+
+Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízení jasu a Wi‑Fi, návrat dotykem i přednost živého/předzápasového režimu zůstávají zachované; profil `slavia` a hokejový režim se nemění.
 
 ## Wi-Fi a OTA
 
