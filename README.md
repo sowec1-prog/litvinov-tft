@@ -58,9 +58,9 @@ Veřejná binárka 1.3.28 neobsahuje soukromé Wi‑Fi ani OTA údaje. Použív�
 
 Slunce se pohybuje zleva doprava mezi vypočteným východem a západem slunce pro dané datum a polohu. Měsíc se symbolicky pohybuje od západu k následujícímu východu; nejde o astronomický výpočet fáze ani skutečné dráhy Měsíce. Za soumraku se mění barva oblohy, v noci jsou vidět stálé hvězdy. Jemná dlažba zůstává pod dělníkem a hodinami.
 
-- Poloha se odhaduje podle veřejné IP při připojení k Wi‑Fi a obnovuje nejvýše jednou za 24 hodin; čas zůstává synchronizovaný přes NTP. Souřadnice i časové pásmo pocházejí z jednoho výsledku.
-- Server použije pouze důvěryhodnou hlavičku `CF-Connecting-IP` a předá IP geolokační službě `ipwho.is` přes HTTPS. Aplikace serveru IP nevrací ani trvale neukládá; v paměti ji používá pro cache do 24 hodin. Poskytovatel geolokace IP obdrží. Odhad polohy může být nepřesný, například při VPN nebo mobilním připojení.
-- TFT ukládá do NVS jen poslední platné souřadnice a POSIX pravidlo časového pásma, nikoli veřejnou IP. Při výpadku služby použije poslední uložené údaje; před prvním úspěšným načtením zůstane původní černé pozadí.
+- Poloha je pevně nastavena na přibližný střed Žatce (okres Louny), souřadnice `50.3274423, 13.545952`; místní čas používá `Europe/Prague` a zůstává synchronizovaný přes NTP.
+- Server už neodhaduje polohu podle veřejné IP ani ji neposílá geolokační službě. Endpoint vrací statickou polohu Žatce a POSIX pravidlo pro časové pásmo.
+- TFT ukládá do NVS poslední platné souřadnice a POSIX pravidlo; při výpadku serveru použije uložené údaje. Před prvním úspěšným načtením zůstane původní černé pozadí.
 - Binárka 1.3.29 neobsahuje soukromé Wi‑Fi ani OTA údaje. Vyžaduje, aby Wi‑Fi už byla uložená v NVS; HTTPS OTA zůstává pull-only. Fyzický displej a skutečná poloha zařízení musí být ověřeny po aktualizaci.
 
 ## Wi-Fi a OTA
