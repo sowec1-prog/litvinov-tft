@@ -1,6 +1,7 @@
 #include "worker_clock_saver.h"
 
 #include <pgmspace.h>
+#include <string.h>
 #include "worker_clock_frames.h"
 #include "worker_clock_saver_logic.h"
 
@@ -322,19 +323,19 @@ void advanceWorker(uint32_t nowMs) {
   if (gWorkerX == targetX && gWorkerY == targetY) startSegmentWork(nowMs);
 }
 
-void drawSegment(Adafruit_ILI9341& display, int16_t x, uint8_t segment) {
+void drawSegment(Adafruit_GFX& display, int16_t x, uint8_t segment) {
   const int16_t* rect = kSegmentRects[segment];
   display.fillRect(x + rect[0], kDigitTopY + rect[1], rect[2], rect[3], kSegmentColor);
 }
 
-void drawSevenSegmentDigit(Adafruit_ILI9341& display, uint8_t digit, uint8_t mask) {
+void drawSevenSegmentDigit(Adafruit_GFX& display, uint8_t digit, uint8_t mask) {
   const int16_t x = kDigitX[digit];
   for (uint8_t segment = 0; segment < kSegmentsPerDigit; ++segment) {
     if (mask & (1U << segment)) drawSegment(display, x, segment);
   }
 }
 
-void drawSegmentCrate(Adafruit_ILI9341& display) {
+void drawSegmentCrate(Adafruit_GFX& display) {
   display.fillRect(kCrateX, kCrateTopY, kCrateWidth, kCrateHeight, kCrateColor);
   display.drawRect(kCrateX, kCrateTopY, kCrateWidth, kCrateHeight, kAccentColor);
   display.drawFastHLine(kCrateX + 1, kCrateTopY + 1, kCrateWidth - 2, kAccentColor);
@@ -349,7 +350,7 @@ void drawSegmentCrate(Adafruit_ILI9341& display) {
   }
 }
 
-void drawCarriedSegment(Adafruit_ILI9341& display, int16_t x, int16_t y) {
+void drawCarriedSegment(Adafruit_GFX& display, int16_t x, int16_t y) {
   if (!gCarryingSegment) return;
   if (gCarriedSegment == 0 || gCarriedSegment == 3 || gCarriedSegment == 6) {
     const int16_t itemX = gWorkerFacingLeft ? x - 2 : x + kWorkerDisplayWidth - 6;
@@ -364,7 +365,7 @@ void drawCarriedSegment(Adafruit_ILI9341& display, int16_t x, int16_t y) {
   }
 }
 
-void drawWorkerLadder(Adafruit_ILI9341& display, uint8_t digit) {
+void drawWorkerLadder(Adafruit_GFX& display, uint8_t digit) {
   const int16_t x = workerLadderX(digit);
   const int16_t top = kDigitTopY - 2;
   const int16_t bottom = static_cast<int16_t>(kWorkerGroundY + kWorkerDisplayHeight);
@@ -375,7 +376,7 @@ void drawWorkerLadder(Adafruit_ILI9341& display, uint8_t digit) {
   }
 }
 
-void drawWorkerScaled(Adafruit_ILI9341& display, int16_t x, int16_t y, uint8_t frame,
+void drawWorkerScaled(Adafruit_GFX& display, int16_t x, int16_t y, uint8_t frame,
                       bool mirrorHorizontally) {
   constexpr uint8_t sourceBytesPerRow = (WORKER_FRAME_WIDTH + 7) / 8;
   for (uint8_t dy = 0; dy < kWorkerDisplayHeight; ++dy) {
@@ -422,9 +423,95 @@ void updateTime(const struct tm& localTime, uint32_t nowMs) {
   else if (minuteKey != gMinuteKey) beginTransition(targetMasks, minuteKey, nowMs);
 }
 
+// Fixed storage instead of two 153,600-byte RGB565 framebuffers: 38,400
+// bytes of lossless palette history + one 5,120-byte RGB565 strip. No heap,
+// PSRAM dependency, allocation failure, or large task-stack allocation.
+constexpr int16_t kCanvasWidth = 320;
+constexpr int16_t kCanvasHeight = 240;
+constexpr int16_t kStripHeight = 8;
+constexpr uint16_t kPalette[] = {
+    kBackground, kSegmentColor, kLadderColor, kCrateColor, kAccentColor};
+uint8_t gPreviousPixels[kCanvasWidth * kCanvasHeight / 2] = {};
+bool gFrameValid = false;
+Adafruit_ILI9341* gFrameDisplay = nullptr;
+
+// Coordinates remain those of the full scene; drawing is clipped to the
+// current strip. All primitives/text still use the real Adafruit_GFX code.
+class StripCanvas : public Adafruit_GFX {
+ public:
+  StripCanvas() : Adafruit_GFX(kCanvasWidth, kCanvasHeight) {}
+  int16_t top = 0;
+  uint16_t pixels[kCanvasWidth * kStripHeight] = {};
+
+  void drawPixel(int16_t x, int16_t y, uint16_t color) override {
+    if (x >= 0 && x < kCanvasWidth && y >= top && y < top + kStripHeight)
+      pixels[(y - top) * kCanvasWidth + x] = color;
+  }
+  void fillRect(int16_t x, int16_t y, int16_t w, int16_t h,
+                uint16_t color) override {
+    int16_t right = x + w;
+    int16_t bottom = y + h;
+    if (x < 0) x = 0;
+    if (y < top) y = top;
+    if (right > kCanvasWidth) right = kCanvasWidth;
+    if (bottom > top + kStripHeight) bottom = top + kStripHeight;
+    for (int16_t row = y; row < bottom; ++row)
+      for (int16_t col = x; col < right; ++col)
+        pixels[(row - top) * kCanvasWidth + col] = color;
+  }
+};
+StripCanvas gCanvas;
+
+uint8_t paletteIndex(uint16_t color) {
+  // Keep the palette in sync with the scene colors above. No quantization.
+  for (uint8_t i = 0; i < sizeof(kPalette) / sizeof(kPalette[0]); ++i)
+    if (kPalette[i] == color) return i;
+  return 0;
+}
+
+void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid,
+               uint32_t nowMs);
+
+void presentFrame(Adafruit_ILI9341& display, const struct tm* localTime,
+                  bool timeValid, uint32_t nowMs) {
+  const bool force = !gFrameValid || gFrameDisplay != &display;
+  for (int16_t top = 0; top < kCanvasHeight; top += kStripHeight) {
+    gCanvas.top = top;
+    drawScene(gCanvas, localTime, timeValid, nowMs);
+    int16_t left = kCanvasWidth;
+    int16_t right = -1;
+    for (int16_t y = 0; y < kStripHeight; ++y) {
+      for (int16_t x = 0; x < kCanvasWidth; ++x) {
+        const uint32_t pos = (top + y) * kCanvasWidth + x;
+        const uint8_t shift = (pos & 1U) * 4;
+        uint8_t& packed = gPreviousPixels[pos / 2];
+        const uint8_t color = paletteIndex(gCanvas.pixels[y * kCanvasWidth + x]);
+        if (force || ((packed >> shift) & 0x0F) != color) {
+          if (x < left) left = x;
+          if (x > right) right = x;
+          packed = (packed & ~(0x0FU << shift)) | (color << shift);
+        }
+      }
+    }
+    if (right < left) continue;
+    const int16_t width = right - left + 1;
+    // Pack the changed bounding span in place (destination never overtakes
+    // unread source rows), for one SPI bitmap transaction per dirty strip.
+    for (int16_t row = 0; row < kStripHeight; ++row)
+      memmove(gCanvas.pixels + row * width,
+              gCanvas.pixels + row * kCanvasWidth + left,
+              width * sizeof(uint16_t));
+    display.drawRGBBitmap(left, top, gCanvas.pixels, width, kStripHeight);
+  }
+  gFrameValid = true;
+  gFrameDisplay = &display;
+}
+
 }  // namespace
 
 void reset() {
+  gFrameValid = false;  // Entry/exit may have drawn a different screen.
+  gFrameDisplay = nullptr;
   gMinuteKey = 0;
   gLastMotionAt = 0;
   gWorkStartedAt = 0;
@@ -452,7 +539,12 @@ void draw(Adafruit_ILI9341& display, const struct tm* localTime, bool timeValid,
           uint32_t nowMs) {
   if (timeValid && localTime != nullptr) updateTime(*localTime, nowMs);
   advanceWorker(nowMs);
+  presentFrame(display, localTime, timeValid, nowMs);
+}
 
+namespace {
+void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid,
+               uint32_t nowMs) {
   display.fillScreen(kBackground);
   if (gHasMinuteKey) {
     for (uint8_t digit = 0; digit < kDigitCount; ++digit) {
@@ -486,4 +578,5 @@ void draw(Adafruit_ILI9341& display, const struct tm* localTime, bool timeValid,
   drawCarriedSegment(display, workerX, workerY);
 }
 
+}  // namespace
 }  // namespace worker_clock_saver

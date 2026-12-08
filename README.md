@@ -48,6 +48,12 @@ Pouze profil `sparta` po pěti minutách bez dotyku nahradí běžnou obrazovku 
 
 Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízení jasu a Wi‑Fi, návrat dotykem i přednost živého/předzápasového režimu zůstávají zachované; profil `slavia` a hokejový režim se nemění.
 
+### Sparta 1.3.28: omezení blikání
+
+Spořič skládá výsledný obraz po pásech v RAM a na displej posílá pouze změněné oblasti bez předchozího mazání obrazovky. Vzhled a logika animace jsou zachované. Oba profily prošly sestavením; host test porovnal 7 412 snímků se starým rendererem bez rozdílu výsledných pixelů a bez mezilehlého zhasínání. Test a jeho omezení jsou v `tests/worker_clock_render/README.md`; fyzické vykreslování této verze dosud není ověřeno.
+
+Veřejná binárka 1.3.28 neobsahuje soukromé Wi‑Fi ani OTA údaje. Používá síť uloženou v NVS; příchozí LAN ArduinoOTA zůstává vypnuté a HTTPS OTA aktivní.
+
 ## Wi-Fi a OTA
 
 1. Pro lokální vývoj zkopíruj `firmware/include/config.h.example` jako `firmware/include/config.h`.
