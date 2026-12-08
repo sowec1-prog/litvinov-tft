@@ -1,0 +1,26 @@
+#pragma once
+
+// Safe configuration for a public OTA release build. Do not add local credentials.
+// A previously configured device reads its Wi-Fi SSID/password from NVS first.
+#define WIFI_SSID "YOUR_2_4_GHZ_WIFI"
+#define WIFI_PASSWORD "YOUR_WIFI_PASSWORD"
+
+// The setup AP values are intentionally the same public fallback as config.h.example.
+#define TFT_SETUP_AP_SSID "Litvinov-TFT-Setup"
+#define TFT_SETUP_AP_PASSWORD "litvinov"
+#define TFT_API_BASE_URL "https://litvinov-server.onrender.com"
+
+#define OTA_HOSTNAME "litvinov-tft"
+// otaConfigured() rejects this placeholder, disabling inbound LAN ArduinoOTA.
+// The pull-only HTTPS remote updater remains enabled.
+#define OTA_PASSWORD "CHANGE_ME_TO_A_LONG_UNIQUE_OTA_PASSWORD"
+
+#define TFT_SCK_PIN 12
+#define TFT_MOSI_PIN 11
+#define TFT_MISO_PIN 13
+#define TFT_CS_PIN 10
+#define TFT_DC_PIN 9
+#define TFT_RST_PIN 14
+#define TFT_BACKLIGHT_PIN 21
+#define TOUCH_CS_PIN 8
+#define TOUCH_IRQ_PIN 18

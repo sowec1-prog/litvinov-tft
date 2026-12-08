@@ -50,10 +50,11 @@ Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízen
 
 ## Wi-Fi a OTA
 
-1. Zkopíruj `firmware/include/config.h.example` jako `firmware/include/config.h`.
-2. Vyplň Wi-Fi, veřejnou adresu API a jedinečné `OTA_PASSWORD` pouze lokálně. `config.h` je ignorován Gitem.
-3. První OTA-capable upload se provádí přes USB; další aktualizace firmware nebo LittleFS přes ArduinoOTA pouze v LAN.
-4. Pokud se TFT dvě minuty nepřipojí k Wi-Fi, otevře vlastní hotspot `Litvinov-TFT-Setup`. Na displeji ukáže adresu `192.168.4.1`, kde lze uložit novou 2,4GHz Wi-Fi.
+1. Pro lokální vývoj zkopíruj `firmware/include/config.h.example` jako `firmware/include/config.h`.
+2. Pro budoucí buildy bez vložených Wi‑Fi údajů použij `firmware/include/config.h.release.example`; vyžaduje, aby síť již byla uložená v NVS. Aktualizace OTA NVS nemaže.
+3. Sparta 1.3.27 byla na výslovný pokyn sestavena se současným SSID a heslem z místního ignorovaného `config.h`, aby zachovala automatické připojení. Protože je repozitář veřejný, lze tyto údaje z binárky získat; po aktualizaci je změň.
+4. Sparta 1.3.27 používá placeholder `OTA_PASSWORD`, takže příchozí LAN ArduinoOTA nespouští; vzdálené HTTPS OTA zůstává aktivní. První OTA-capable firmware se nahrává přes USB.
+5. Pokud se TFT dvě minuty nepřipojí k Wi-Fi, otevře vlastní hotspot `Litvinov-TFT-Setup`. Na displeji ukáže adresu `192.168.4.1`, kde lze uložit novou 2,4GHz Wi-Fi.
 
 Nikdy nevystavuj OTA port do internetu a nikdy nepřipojuj 5V signál přímo na GPIO ESP32-S3.
 
