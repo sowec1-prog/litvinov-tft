@@ -16,6 +16,9 @@ constexpr uint8_t kWorkerDisplayWidth = 20;
 constexpr uint8_t kWorkerDisplayHeight = 20;
 constexpr uint8_t kDigitWidth = 38;
 constexpr int16_t kDigitTopY = 58;
+constexpr int16_t kSolarSceneYOffset = 12;
+constexpr int16_t kSolarRoadTopY = 197;
+constexpr int16_t kSolarRoadHeight = 43;
 constexpr float kWorkerGroundY = 164.0f;
 constexpr float kWorkerMinX = 48.0f;
 constexpr float kWorkerMaxX = 297.0f;
@@ -38,18 +41,16 @@ constexpr uint16_t kSegmentColor = ILI9341_WHITE;
 constexpr uint16_t kLadderColor = ILI9341_DARKGREY;
 constexpr uint16_t kCrateColor = 0x5AEB;
 constexpr uint16_t kAccentColor = 0xC800;
-constexpr uint16_t kSkyDayTop = 0x1A8F;
-constexpr uint16_t kSkyDayHorizon = 0x5D57;
-constexpr uint16_t kSkyTwilightTop = 0x38ED;
-constexpr uint16_t kSkyTwilightHorizon = 0xBBAD;
-constexpr uint16_t kSkyNightTop = 0x08A5;
-constexpr uint16_t kSkyNightHorizon = 0x1968;
+constexpr uint16_t kSkyDayColor = 0x3BF3;
+constexpr uint16_t kSkyTwilightColor = 0x7A4D;
+constexpr uint16_t kSkyNightColor = 0x1106;
 constexpr uint16_t kRoadMortar = 0x2146;
 constexpr uint16_t kCobbleDark = 0x4AAB;
 constexpr uint16_t kCobbleMid = 0x5B0D;
 constexpr uint16_t kCobbleLight = 0x6B8F;
 constexpr uint16_t kSunColor = 0xFDE0;
 constexpr uint8_t kDigitX[kDigitCount] = {31, 82, 202, 253};
+constexpr uint8_t kSolarDigitX[kDigitCount] = {43, 94, 190, 241};
 constexpr bool kLadderOnLeft[kDigitCount] = {false, false, true, false};
 constexpr int16_t kSegmentRects[kSegmentsPerDigit][4] = {
     {7, 0, 24, 6}, {33, 8, 5, 39}, {33, 57, 5, 39}, {7, 98, 24, 6},
@@ -84,11 +85,16 @@ TaskPhase gTaskPhase = TaskPhase::kIdle;
 bool gCarryingSegment = false;
 uint8_t gCarriedSegment = 0;
 uint8_t gCrateInventory = kCrateInitialInventory;
+bool gSolarLayoutActive = false;
+
+uint8_t digitXForLayout(uint8_t digit) {
+  return gSolarLayoutActive ? kSolarDigitX[digit] : kDigitX[digit];
+}
 
 int16_t segmentCenterX(uint8_t slot) {
   const uint8_t digit = slot / kSegmentsPerDigit;
   const uint8_t segment = slot % kSegmentsPerDigit;
-  const int16_t x = kDigitX[digit];
+  const int16_t x = digitXForLayout(digit);
   switch (segment) {
     case 0:
     case 3:
@@ -103,8 +109,8 @@ int16_t segmentCenterX(uint8_t slot) {
 
 int16_t workerLadderX(uint8_t digit) {
   return kLadderOnLeft[digit]
-      ? kDigitX[digit] - 5
-      : kDigitX[digit] + kDigitWidth + 2;
+      ? digitXForLayout(digit) - 5
+      : digitXForLayout(digit) + kDigitWidth + 2;
 }
 
 int16_t workerLeftForSlot(uint8_t slot) {
@@ -335,25 +341,29 @@ void advanceWorker(uint32_t nowMs) {
   if (gWorkerX == targetX && gWorkerY == targetY) startSegmentWork(nowMs);
 }
 
-void drawSegment(Adafruit_GFX& display, int16_t x, uint8_t segment) {
+void drawSegment(Adafruit_GFX& display, int16_t x, uint8_t segment,
+                 int16_t yOffset) {
   const int16_t* rect = kSegmentRects[segment];
-  display.fillRect(x + rect[0], kDigitTopY + rect[1], rect[2], rect[3], kSegmentColor);
+  display.fillRect(x + rect[0], kDigitTopY + yOffset + rect[1], rect[2], rect[3],
+                   kSegmentColor);
 }
 
-void drawSevenSegmentDigit(Adafruit_GFX& display, uint8_t digit, uint8_t mask) {
-  const int16_t x = kDigitX[digit];
+void drawSevenSegmentDigit(Adafruit_GFX& display, uint8_t digit, uint8_t mask,
+                           int16_t yOffset) {
+  const int16_t x = digitXForLayout(digit);
   for (uint8_t segment = 0; segment < kSegmentsPerDigit; ++segment) {
-    if (mask & (1U << segment)) drawSegment(display, x, segment);
+    if (mask & (1U << segment)) drawSegment(display, x, segment, yOffset);
   }
 }
 
-void drawSegmentCrate(Adafruit_GFX& display) {
-  display.fillRect(kCrateX, kCrateTopY, kCrateWidth, kCrateHeight, kCrateColor);
-  display.drawRect(kCrateX, kCrateTopY, kCrateWidth, kCrateHeight, kAccentColor);
-  display.drawFastHLine(kCrateX + 1, kCrateTopY + 1, kCrateWidth - 2, kAccentColor);
+void drawSegmentCrate(Adafruit_GFX& display, int16_t yOffset) {
+  const int16_t top = kCrateTopY + yOffset;
+  display.fillRect(kCrateX, top, kCrateWidth, kCrateHeight, kCrateColor);
+  display.drawRect(kCrateX, top, kCrateWidth, kCrateHeight, kAccentColor);
+  display.drawFastHLine(kCrateX + 1, top + 1, kCrateWidth - 2, kAccentColor);
   for (uint8_t item = 0; item < gCrateInventory && item < kCrateVisibleSlots; ++item) {
     const int16_t x = kCrateX + 2 + (item % kCrateColumns) * 6;
-    const int16_t y = kCrateTopY + 3 + (item / kCrateColumns) * 4;
+    const int16_t y = top + 3 + (item / kCrateColumns) * 4;
     if ((item & 1U) == 0) {
       display.fillRect(x, y, 4, 2, kSegmentColor);
     } else {
@@ -377,10 +387,11 @@ void drawCarriedSegment(Adafruit_GFX& display, int16_t x, int16_t y) {
   }
 }
 
-void drawWorkerLadder(Adafruit_GFX& display, uint8_t digit) {
+void drawWorkerLadder(Adafruit_GFX& display, uint8_t digit, int16_t yOffset) {
   const int16_t x = workerLadderX(digit);
-  const int16_t top = kDigitTopY - 2;
-  const int16_t bottom = static_cast<int16_t>(kWorkerGroundY + kWorkerDisplayHeight);
+  const int16_t top = kDigitTopY - 2 + yOffset;
+  const int16_t bottom = static_cast<int16_t>(
+      kWorkerGroundY + kWorkerDisplayHeight + yOffset);
   display.drawFastVLine(x, top, bottom - top, kLadderColor);
   display.drawFastVLine(x + 3, top, bottom - top, kLadderColor);
   for (int16_t y = top + 8; y < bottom; y += 14) {
@@ -443,9 +454,8 @@ constexpr int16_t kCanvasHeight = 240;
 constexpr int16_t kStripHeight = 8;
 constexpr uint16_t kPalette[] = {
     kBackground, kSegmentColor, kLadderColor, kCrateColor, kAccentColor,
-    kSkyDayTop, kSkyDayHorizon, kSkyTwilightTop, kSkyTwilightHorizon,
-    kSkyNightTop, kSkyNightHorizon, kRoadMortar, kCobbleDark, kCobbleMid,
-    kCobbleLight, kSunColor};
+    kSkyDayColor, kSkyTwilightColor, kSkyNightColor, kRoadMortar, kCobbleDark,
+    kCobbleMid, kCobbleLight, kSunColor};
 static_assert(sizeof(kPalette) / sizeof(kPalette[0]) <= 16,
               "Four-bit previous-pixel palette has a maximum of 16 colors");
 uint8_t gPreviousPixels[kCanvasWidth * kCanvasHeight / 2] = {};
@@ -601,12 +611,10 @@ SolarSceneData calculateSolarScene(const struct tm* localTime, bool timeValid) {
   return scene;
 }
 
-uint16_t skyColorAt(const SolarSceneData& scene, int16_t y) {
-  if (scene.twilight)
-    return y < 86 ? kSkyTwilightTop : kSkyTwilightHorizon;
-  if (scene.daytime)
-    return y < 86 ? kSkyDayTop : kSkyDayHorizon;
-  return y < 86 ? kSkyNightTop : kSkyNightHorizon;
+uint16_t skyColorForScene(const SolarSceneData& scene) {
+  if (scene.twilight) return kSkyTwilightColor;
+  if (scene.daytime) return kSkyDayColor;
+  return kSkyNightColor;
 }
 
 void drawStars(Adafruit_GFX& display) {
@@ -619,17 +627,15 @@ void drawStars(Adafruit_GFX& display) {
 }
 
 void drawSkyAndCelestial(Adafruit_GFX& display, const SolarSceneData& scene) {
-  const uint16_t topColor = skyColorAt(scene, 0);
-  const uint16_t horizonColor = skyColorAt(scene, 100);
-  display.fillRect(0, 0, 320, 86, topColor);
-  display.fillRect(0, 86, 320, 99, horizonColor);
+  const uint16_t skyColor = skyColorForScene(scene);
+  display.fillRect(0, 0, 320, kSolarRoadTopY, skyColor);
   if (!scene.daytime && !scene.twilight) drawStars(display);
 
   if (scene.daytime) {
     const double dayLength = scene.sunset - scene.sunrise;
     const double progress = (scene.minute - scene.sunrise) / dayLength;
     const int x = sunPositionMinute(scene.minute, scene.sunrise, scene.sunset);
-    const int y = 88 - static_cast<int>(lround(sin(kSolarPi * progress) * 55.0));
+    const int y = 100 - static_cast<int>(lround(sin(kSolarPi * progress) * 55.0));
     display.drawFastHLine(x - 10, y, 20, kSunColor);
     display.drawFastVLine(x, y - 10, 20, kSunColor);
     display.fillCircle(x, y, 7, kSunColor);
@@ -639,16 +645,16 @@ void drawSkyAndCelestial(Adafruit_GFX& display, const SolarSceneData& scene) {
     if (elapsed < 0.0) elapsed += 1440.0;
     const double progress = duration > 0 ? elapsed / duration : 0.0;
     const int x = moonPositionMinute(scene.minute, scene.sunset, scene.nextSunrise);
-    const int y = 88 - static_cast<int>(lround(sin(kSolarPi * progress) * 50.0));
+    const int y = 100 - static_cast<int>(lround(sin(kSolarPi * progress) * 50.0));
     display.fillCircle(x, y, 7, kSegmentColor);
-    display.fillCircle(x + 4, y - 3, 7, skyColorAt(scene, y));
+    display.fillCircle(x + 4, y - 3, 7, skyColor);
   }
 }
 
 void drawCobblestoneRoad(Adafruit_GFX& display) {
-  display.fillRect(0, 185, 320, 55, kRoadMortar);
-  for (int16_t row = 0; row < 6; ++row) {
-    const int16_t y = 186 + row * 10;
+  display.fillRect(0, kSolarRoadTopY, 320, kSolarRoadHeight, kRoadMortar);
+  for (int16_t row = 0; row < 5; ++row) {
+    const int16_t y = kSolarRoadTopY + 1 + row * 10;
     const int16_t offset = (row & 1) ? -10 : 0;
     for (int16_t x = offset; x < 320; x += 20) {
       const uint8_t shade = static_cast<uint8_t>((row * 3 + (x + 320) / 20) % 3);
@@ -658,7 +664,7 @@ void drawCobblestoneRoad(Adafruit_GFX& display) {
       display.drawFastHLine(x + 5, y + 2, 9, kLadderColor);
     }
   }
-  display.drawFastHLine(8, 185, 304, kLadderColor);
+  display.drawFastHLine(8, kSolarRoadTopY, 304, kLadderColor);
 }
 
 void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid,
@@ -667,6 +673,7 @@ void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid
 void presentFrame(Adafruit_ILI9341& display, const struct tm* localTime,
                   bool timeValid, uint32_t nowMs) {
   gSolarScene = calculateSolarScene(localTime, timeValid);
+  gSolarLayoutActive = gSolarScene.valid;
   const bool force = !gFrameValid || gFrameDisplay != &display;
   for (int16_t top = 0; top < kCanvasHeight; top += kStripHeight) {
     gCanvas.top = top;
@@ -705,6 +712,7 @@ void presentFrame(Adafruit_ILI9341& display, const struct tm* localTime,
 void reset() {
   gFrameValid = false;  // Entry/exit may have drawn a different screen.
   gFrameDisplay = nullptr;
+  gSolarLayoutActive = false;
   gMinuteKey = 0;
   gLastMotionAt = 0;
   gWorkStartedAt = 0;
@@ -762,6 +770,7 @@ void draw(Adafruit_ILI9341& display, const struct tm* localTime, bool timeValid,
 namespace {
 void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid,
                uint32_t nowMs) {
+  const int16_t sceneYOffset = gSolarLayoutActive ? kSolarSceneYOffset : 0;
   display.fillScreen(kBackground);
   if (gSolarScene.valid) {
     drawSkyAndCelestial(display, gSolarScene);
@@ -769,7 +778,7 @@ void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid
   }
   if (gHasMinuteKey) {
     for (uint8_t digit = 0; digit < kDigitCount; ++digit) {
-      drawSevenSegmentDigit(display, digit, gVisibleMasks[digit]);
+      drawSevenSegmentDigit(display, digit, gVisibleMasks[digit], sceneYOffset);
     }
   } else {
     display.setTextColor(kSegmentColor);
@@ -780,21 +789,21 @@ void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid
   }
 
   if (!timeValid || localTime == nullptr || localTime->tm_sec % 2 == 0) {
-    display.fillCircle(160, 91, 4, kAccentColor);
-    display.fillCircle(160, 130, 4, kAccentColor);
+    display.fillCircle(160, 91 + sceneYOffset, 4, kAccentColor);
+    display.fillCircle(160, 130 + sceneYOffset, 4, kAccentColor);
   }
   if (gWorkerLadderDigit >= 0) {
-    drawWorkerLadder(display, static_cast<uint8_t>(gWorkerLadderDigit));
+    drawWorkerLadder(display, static_cast<uint8_t>(gWorkerLadderDigit), sceneYOffset);
   }
   if (!gSolarScene.valid) display.drawFastHLine(8, 185, 304, kLadderColor);
-  drawSegmentCrate(display);
+  drawSegmentCrate(display, sceneYOffset);
 
   const uint8_t frame = gWorkerWorking
       ? WORKER_WALK_FRAME_COUNT +
             ((nowMs - gWorkStartedAt) / WORKER_FRAME_MS) % WORKER_WORK_FRAME_COUNT
       : (nowMs / WORKER_FRAME_MS) % WORKER_WALK_FRAME_COUNT;
   const int16_t workerX = static_cast<int16_t>(gWorkerX + 0.5f);
-  const int16_t workerY = static_cast<int16_t>(gWorkerY + 0.5f);
+  const int16_t workerY = static_cast<int16_t>(gWorkerY + 0.5f) + sceneYOffset;
   drawWorkerScaled(display, workerX, workerY, frame, gWorkerFacingLeft);
   drawCarriedSegment(display, workerX, workerY);
 }

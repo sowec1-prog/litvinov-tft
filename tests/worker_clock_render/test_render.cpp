@@ -55,8 +55,22 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
  require(actual.blackouts==0,"solar saver must not blank the display");
  require(actual.bitmaps==30,"solar first frame updates through bounded strips");
  require(actual.pixels[0]==expectedTopColor,"solar phase selects the expected sky");
- static const uint16_t allowed[]={0x0000,0xFFFF,0x7BEF,0x5AEB,0xC800,0x1A8F,
-   0x5D57,0x38ED,0xBBAD,0x08A5,0x1968,0x2146,0x4AAB,0x5B0D,0x6B8F,0xFDE0};
+ require(actual.pixels[0]==actual.pixels[86*320] &&
+         actual.pixels[0]==actual.pixels[196*320],
+         "solar sky stays one color from top to lowered horizon");
+ require(actual.pixels[197*320]==0x2146,
+         "shorter cobblestone sidewalk begins lower in frame");
+ if(expectedTopColor==0x3BF3) {
+  require(actual.pixels[103*320+130]==0xFFFF,
+          "inner hour digit moves toward the colon");
+  require(actual.pixels[103*320+118]==expectedTopColor,
+          "old wide digit position is vacated");
+  require(actual.pixels[103*320+160]==0xC800 &&
+          actual.pixels[103*320+172]==expectedTopColor,
+          "colon is centered with a narrower digit-to-colon gap");
+ }
+ static const uint16_t allowed[]={0x0000,0xFFFF,0x7BEF,0x5AEB,0xC800,
+   0x3BF3,0x7A4D,0x1106,0x2146,0x4AAB,0x5B0D,0x6B8F,0xFDE0};
  bool hasMortar=false;
  for(uint16_t color:actual.pixels) {
   require(std::find(allowed,allowed+sizeof(allowed)/sizeof(allowed[0]),color)!=
@@ -119,13 +133,13 @@ int main() {
  #endif
  tm sky={}; sky.tm_year=126; sky.tm_mon=5; sky.tm_mday=21; sky.tm_yday=171;
  sky.tm_isdst=1; sky.tm_hour=4; sky.tm_min=30;
- solarFrame(actual,sky,"preview-sky-dawn.ppm",0x38ED,50000);
+ solarFrame(actual,sky,"preview-sky-dawn.ppm",0x7A4D,50000);
  sky.tm_hour=12; sky.tm_min=0;
- solarFrame(actual,sky,"preview-sky-noon.ppm",0x1A8F,50140);
+ solarFrame(actual,sky,"preview-sky-noon.ppm",0x3BF3,50140);
  sky.tm_hour=21; sky.tm_min=30;
- solarFrame(actual,sky,"preview-sky-dusk.ppm",0x38ED,50280);
+ solarFrame(actual,sky,"preview-sky-dusk.ppm",0x7A4D,50280);
  sky.tm_hour=0; sky.tm_mday=22; sky.tm_yday=172; sky.tm_min=30;
- solarFrame(actual,sky,"preview-sky-night.ppm",0x08A5,50420);
+ solarFrame(actual,sky,"preview-sky-night.ppm",0x1106,50420);
  #endif
  printf("PASS: %u differential frames; zero physical clears/intermediate-color writes; max steady bitmaps=%u, max steady pixel writes=%u, total steady pixel writes=%llu\n",frames,maxBitmaps,maxWrites,totalWrites);
 }
