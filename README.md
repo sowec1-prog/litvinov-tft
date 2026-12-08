@@ -44,7 +44,7 @@ Firmware po prvním připojení Wi-Fi a potom jednou za 24 hodin načte manifest
 
 ## Sparta: spořič hodin s dělníkem
 
-Pouze profil `sparta` po pěti minutách bez dotyku nahradí běžnou obrazovku spořičem `HH:MM` se sedmisegmentovými číslicemi a dělníkem v logické velikosti `20 × 20 px`. Dělník chodí po spodní hraně, vyndá nepotřebný segment z číslice a odnese jej do bedýnky; nový segment si z bedýnky vezme, donese k číslici a namontuje. Mění pouze segmenty, které se při změně minuty opravdu změnily; ostatní zůstávají rozsvícené a mezi segmenty zůstává tmavá mezera. Spořič neobsahuje počasí, draka ani jiné scény.
+Pouze profil `sparta` po pěti minutách bez dotyku nahradí běžnou obrazovku spořičem `HH:MM` se sedmisegmentovými číslicemi a dělníkem v logické velikosti `20 × 20 px`. Dělník chodí po spodní hraně, vyndá nepotřebný segment z číslice a odnese jej do bedýnky; nový segment si z bedýnky vezme, donese k číslici a namontuje. Mění pouze segmenty, které se při změně minuty opravdu změnily; ostatní zůstávají rozsvícené a mezi segmenty zůstává tmavá mezera. Ve verzi 1.3.29 má spořič také oblohu podle místního času a jemnou historickou cestu z kočičích hlav; neobsahuje počasí ani jiné nesouvisející scény.
 
 Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízení jasu a Wi‑Fi, návrat dotykem i přednost živého/předzápasového režimu zůstávají zachované; profil `slavia` a hokejový režim se nemění.
 
@@ -53,6 +53,15 @@ Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízen
 Spořič skládá výsledný obraz po pásech v RAM a na displej posílá pouze změněné oblasti bez předchozího mazání obrazovky. Vzhled a logika animace jsou zachované. Oba profily prošly sestavením; host test porovnal 7 412 snímků se starým rendererem bez rozdílu výsledných pixelů a bez mezilehlého zhasínání. Test a jeho omezení jsou v `tests/worker_clock_render/README.md`; fyzické vykreslování této verze dosud není ověřeno.
 
 Veřejná binárka 1.3.28 neobsahuje soukromé Wi‑Fi ani OTA údaje. Používá síť uloženou v NVS; příchozí LAN ArduinoOTA zůstává vypnuté a HTTPS OTA aktivní.
+
+### Sparta 1.3.29: obloha a historická cesta
+
+Slunce se pohybuje zleva doprava mezi vypočteným východem a západem slunce pro dané datum a polohu. Měsíc se symbolicky pohybuje od západu k následujícímu východu; nejde o astronomický výpočet fáze ani skutečné dráhy Měsíce. Za soumraku se mění barva oblohy, v noci jsou vidět stálé hvězdy. Jemná dlažba zůstává pod dělníkem a hodinami.
+
+- Poloha se odhaduje podle veřejné IP při připojení k Wi‑Fi a obnovuje nejvýše jednou za 24 hodin; čas zůstává synchronizovaný přes NTP. Souřadnice i časové pásmo pocházejí z jednoho výsledku.
+- Server použije pouze důvěryhodnou hlavičku `CF-Connecting-IP` a předá IP geolokační službě `ipwho.is` přes HTTPS. Aplikace serveru IP nevrací ani trvale neukládá; v paměti ji používá pro cache do 24 hodin. Poskytovatel geolokace IP obdrží. Odhad polohy může být nepřesný, například při VPN nebo mobilním připojení.
+- TFT ukládá do NVS jen poslední platné souřadnice a POSIX pravidlo časového pásma, nikoli veřejnou IP. Při výpadku služby použije poslední uložené údaje; před prvním úspěšným načtením zůstane původní černé pozadí.
+- Binárka 1.3.29 neobsahuje soukromé Wi‑Fi ani OTA údaje. Vyžaduje, aby Wi‑Fi už byla uložená v NVS; HTTPS OTA zůstává pull-only. Fyzický displej a skutečná poloha zařízení musí být ověřeny po aktualizaci.
 
 ## Wi-Fi a OTA
 

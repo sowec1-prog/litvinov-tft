@@ -69,6 +69,9 @@ static constexpr uint8_t INTERMISSION_BRIGHTNESS = 35;
 static constexpr uint32_t BOOT_BACKLIGHT_RAMP_MS = 1600;
 // HTTPS OTA stačí ověřit při startu a pak jednou za 24 hodin.
 static constexpr uint32_t REMOTE_UPDATE_CHECK_MS = 24UL * 60UL * 60UL * 1000UL;
+static constexpr uint32_t SKY_LOCATION_RETRY_MS = 15UL * 60UL * 1000UL;
+static constexpr uint32_t SKY_LOCATION_REFRESH_MS = 24UL * 60UL * 60UL * 1000UL;
+static constexpr char DEFAULT_TIMEZONE_POSIX[] = "CET-1CEST,M3.5.0/2,M10.5.0/3";
 static constexpr uint16_t TOP_BAR_H = 28;
 static constexpr uint16_t BACKGROUND = ILI9341_BLACK;
 static constexpr uint16_t PANEL = 0x10C4;  // preview CSS #101823
@@ -82,6 +85,15 @@ static constexpr byte DNS_PORT = 53;
 WebServer wifiSetupServer(80);
 DNSServer wifiSetupDns;
 Preferences wifiPreferences;
+Preferences skyPreferences;
+double skyLatitude = 0.0;
+double skyLongitude = 0.0;
+String skyTimezonePosix;
+bool skyLocationLoaded = false;
+bool skyLocationFetchSucceeded = false;
+bool skyFetchAttempted = false;
+bool skyWifiWasConnected = false;
+uint32_t lastSkyFetchAttempt = 0;
 bool wifiSetupPortalActive = false;
 bool wifiSetupStarted = false;
 bool wifiSetupPortalSuppressed = false;
@@ -407,9 +419,33 @@ bool shouldShowClockSaver() {
 #endif
 }
 
+int64_t civilTimeSeconds(const struct tm& value) {
+  int year = value.tm_year + 1900;
+  const int month = value.tm_mon + 1;
+  year -= month <= 2;
+  const int era = (year >= 0 ? year : year - 399) / 400;
+  const unsigned yearOfEra = static_cast<unsigned>(year - era * 400);
+  const unsigned shiftedMonth = static_cast<unsigned>(month + (month > 2 ? -3 : 9));
+  const unsigned dayOfYear = (153 * shiftedMonth + 2) / 5 +
+                             static_cast<unsigned>(value.tm_mday - 1);
+  const unsigned dayOfEra = yearOfEra * 365 + yearOfEra / 4 -
+                            yearOfEra / 100 + dayOfYear;
+  const int64_t days = static_cast<int64_t>(era) * 146097 + dayOfEra;
+  return days * 86400 + value.tm_hour * 3600 + value.tm_min * 60 + value.tm_sec;
+}
+
 void drawWorkerClockSaver() {
   struct tm timeinfo = {};
   const bool timeValid = getLocalTime(&timeinfo, 5);
+  if (timeValid) {
+    const time_t epoch = time(nullptr);
+    struct tm utcTime = {};
+    if (gmtime_r(&epoch, &utcTime)) {
+      const int64_t offset = civilTimeSeconds(timeinfo) - civilTimeSeconds(utcTime);
+      if (offset >= -14 * 3600 && offset <= 14 * 3600)
+        worker_clock_saver::setLocalUtcOffsetSeconds(static_cast<int32_t>(offset));
+    }
+  }
   worker_clock_saver::draw(tft, timeValid ? &timeinfo : nullptr, timeValid, millis());
 }
 
@@ -805,6 +841,94 @@ void checkRemoteFirmwareUpdate() {
   ESP.restart();
 }
 
+void loadSkyLocationSettings() {
+#if TFT_WORKER_CLOCK_SCREENSAVER
+  skyPreferences.begin("sky", true);
+  const bool hasCoordinates = skyPreferences.isKey("lat") && skyPreferences.isKey("lon");
+  const double latitude = skyPreferences.getDouble("lat", 999.0);
+  const double longitude = skyPreferences.getDouble("lon", 999.0);
+  skyTimezonePosix = skyPreferences.getString("tz", "");
+  skyPreferences.end();
+  if (hasCoordinates && latitude >= -90.0 && latitude <= 90.0 &&
+      longitude >= -180.0 && longitude <= 180.0 && !skyTimezonePosix.isEmpty()) {
+    skyLatitude = latitude;
+    skyLongitude = longitude;
+    skyLocationLoaded = true;
+    worker_clock_saver::setSolarLocation(skyLatitude, skyLongitude);
+    setenv("TZ", skyTimezonePosix.c_str(), 1);
+    tzset();
+  } else {
+    skyTimezonePosix = "";
+  }
+#endif
+}
+
+bool refreshSkyLocation() {
+#if TFT_WORKER_CLOCK_SCREENSAVER
+  if (WiFi.status() != WL_CONNECTED || wifiSetupPortalActive) return false;
+  WiFiClientSecure client;
+  client.setCACert(kRemoteOtaRootCa);
+  HTTPClient http;
+  http.setTimeout(8000);
+  const String url = String(TFT_API_BASE_URL) + "/api/v1/tft/sky?channel=sparta";
+  if (!http.begin(client, url)) return false;
+  const int status = http.GET();
+  if (status != HTTP_CODE_OK) {
+    http.end();
+    return false;
+  }
+  const String body = http.getString();
+  http.end();
+
+  JsonDocument response;
+  if (deserializeJson(response, body) || !(response["available"] | false) ||
+      response["latitude"].isNull() || response["longitude"].isNull()) return false;
+  const double latitude = response["latitude"].as<double>();
+  const double longitude = response["longitude"].as<double>();
+  const String timezone = response["timezone"] | "";
+  const String timezonePosix = response["timezone_posix"] | "";
+  if (!isfinite(latitude) || !isfinite(longitude) || latitude < -90.0 ||
+      latitude > 90.0 || longitude < -180.0 || longitude > 180.0 ||
+      timezone.isEmpty() || timezonePosix.isEmpty() || timezonePosix.length() > 80) return false;
+
+  skyPreferences.begin("sky", false);
+  const size_t latBytes = skyPreferences.putDouble("lat", latitude);
+  const size_t lonBytes = skyPreferences.putDouble("lon", longitude);
+  const size_t tzBytes = skyPreferences.putString("tz", timezonePosix);
+  skyPreferences.end();
+  if (latBytes == 0 || lonBytes == 0 || tzBytes == 0) return false;
+  if (setenv("TZ", timezonePosix.c_str(), 1) != 0) return false;
+  tzset();
+  skyLatitude = latitude;
+  skyLongitude = longitude;
+  skyTimezonePosix = timezonePosix;
+  skyLocationLoaded = true;
+  worker_clock_saver::setSolarLocation(latitude, longitude);
+  return true;
+#else
+  return false;
+#endif
+}
+
+void updateSkyLocation() {
+#if TFT_WORKER_CLOCK_SCREENSAVER
+  if (WiFi.status() != WL_CONNECTED) {
+    skyWifiWasConnected = false;
+    return;
+  }
+  if (!skyWifiWasConnected) {
+    skyWifiWasConnected = true;
+    skyFetchAttempted = false;
+  }
+  const uint32_t interval = skyLocationFetchSucceeded
+      ? SKY_LOCATION_REFRESH_MS : SKY_LOCATION_RETRY_MS;
+  if (skyFetchAttempted && millis() - lastSkyFetchAttempt < interval) return;
+  skyFetchAttempted = true;
+  lastSkyFetchAttempt = millis();
+  skyLocationFetchSucceeded = refreshSkyLocation();
+#endif
+}
+
 String visibleMatchKey() {
   return match.state + "|" + match.competition + "|" + match.homeCode + "|" + match.awayCode + "|" +
       match.homeLogo + "|" + match.awayLogo + "|" + match.statusText + "|" + match.periodText + "|" + match.liveEvent + "|" +
@@ -956,7 +1080,10 @@ void setup() {
   touch.begin(SPI);
   touch.setRotation(1);
   u8g2.begin(tft);
-  configTzTime("CET-1CEST,M3.5.0,M10.5.0/3", "pool.ntp.org", "time.nist.gov");
+  loadSkyLocationSettings();
+  const char* timezone = skyTimezonePosix.isEmpty()
+      ? DEFAULT_TIMEZONE_POSIX : skyTimezonePosix.c_str();
+  configTzTime(timezone, "pool.ntp.org", "time.nist.gov");
   // Keep the RTC accurate without an hourly NTP wake-up: sync at boot, then with the daily OTA check.
   sntp_set_sync_interval(REMOTE_UPDATE_CHECK_MS);
   sntp_restart();
@@ -973,6 +1100,7 @@ void loop() {
   handleTouch();
   if (!clockSaverActive) handleWifiSetup();
   if (WiFi.status() == WL_CONNECTED) {
+    updateSkyLocation();
     if (!otaReady) startOta();
     if (otaReady) ArduinoOTA.handle();
     if (lastRemoteUpdateCheck == 0 || millis() - lastRemoteUpdateCheck >= REMOTE_UPDATE_CHECK_MS) {

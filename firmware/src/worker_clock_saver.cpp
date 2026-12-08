@@ -4,6 +4,7 @@
 #include <string.h>
 #include "worker_clock_frames.h"
 #include "worker_clock_saver_logic.h"
+#include "sky_logic.h"
 
 namespace worker_clock_saver {
 namespace {
@@ -37,6 +38,17 @@ constexpr uint16_t kSegmentColor = ILI9341_WHITE;
 constexpr uint16_t kLadderColor = ILI9341_DARKGREY;
 constexpr uint16_t kCrateColor = 0x5AEB;
 constexpr uint16_t kAccentColor = 0xC800;
+constexpr uint16_t kSkyDayTop = 0x1A8F;
+constexpr uint16_t kSkyDayHorizon = 0x5D57;
+constexpr uint16_t kSkyTwilightTop = 0x38ED;
+constexpr uint16_t kSkyTwilightHorizon = 0xBBAD;
+constexpr uint16_t kSkyNightTop = 0x08A5;
+constexpr uint16_t kSkyNightHorizon = 0x1968;
+constexpr uint16_t kRoadMortar = 0x2146;
+constexpr uint16_t kCobbleDark = 0x4AAB;
+constexpr uint16_t kCobbleMid = 0x5B0D;
+constexpr uint16_t kCobbleLight = 0x6B8F;
+constexpr uint16_t kSunColor = 0xFDE0;
 constexpr uint8_t kDigitX[kDigitCount] = {31, 82, 202, 253};
 constexpr bool kLadderOnLeft[kDigitCount] = {false, false, true, false};
 constexpr int16_t kSegmentRects[kSegmentsPerDigit][4] = {
@@ -430,10 +442,37 @@ constexpr int16_t kCanvasWidth = 320;
 constexpr int16_t kCanvasHeight = 240;
 constexpr int16_t kStripHeight = 8;
 constexpr uint16_t kPalette[] = {
-    kBackground, kSegmentColor, kLadderColor, kCrateColor, kAccentColor};
+    kBackground, kSegmentColor, kLadderColor, kCrateColor, kAccentColor,
+    kSkyDayTop, kSkyDayHorizon, kSkyTwilightTop, kSkyTwilightHorizon,
+    kSkyNightTop, kSkyNightHorizon, kRoadMortar, kCobbleDark, kCobbleMid,
+    kCobbleLight, kSunColor};
+static_assert(sizeof(kPalette) / sizeof(kPalette[0]) <= 16,
+              "Four-bit previous-pixel palette has a maximum of 16 colors");
 uint8_t gPreviousPixels[kCanvasWidth * kCanvasHeight / 2] = {};
 bool gFrameValid = false;
 Adafruit_ILI9341* gFrameDisplay = nullptr;
+bool gSolarLocationValid = false;
+double gSolarLatitude = 0.0;
+double gSolarLongitude = 0.0;
+int32_t gLocalUtcOffsetSeconds = 0;
+struct SolarSceneData {
+  bool valid;
+  bool daytime;
+  bool twilight;
+  bool moonVisible;
+  double minute;
+  int sunrise;
+  int sunset;
+  int nextSunrise;
+};
+SolarSceneData gSolarScene = {};
+bool gCachedSolarValid = false;
+int gCachedDateKey = -1;
+int32_t gCachedOffsetSeconds = 0;
+double gCachedLatitude = 1000.0;
+double gCachedLongitude = 1000.0;
+SolarTimes gCachedToday = {false, 0, 0};
+SolarTimes gCachedTomorrow = {false, 0, 0};
 
 // Coordinates remain those of the full scene; drawing is clipped to the
 // current strip. All primitives/text still use the real Adafruit_GFX code.
@@ -469,11 +508,165 @@ uint8_t paletteIndex(uint16_t color) {
   return 0;
 }
 
+int64_t civilSeconds(const struct tm& value) {
+  int year = value.tm_year + 1900;
+  const int month = value.tm_mon + 1;
+  year -= month <= 2;
+  const int era = (year >= 0 ? year : year - 399) / 400;
+  const unsigned yearOfEra = static_cast<unsigned>(year - era * 400);
+  const unsigned shiftedMonth = static_cast<unsigned>(month + (month > 2 ? -3 : 9));
+  const unsigned dayOfYear = (153 * shiftedMonth + 2) / 5 +
+                             static_cast<unsigned>(value.tm_mday - 1);
+  const unsigned dayOfEra = yearOfEra * 365 + yearOfEra / 4 -
+                            yearOfEra / 100 + dayOfYear;
+  const int64_t days = static_cast<int64_t>(era) * 146097 + dayOfEra;
+  return days * 86400 + value.tm_hour * 3600 + value.tm_min * 60 + value.tm_sec;
+}
+
+bool safeLocaltime(time_t epoch, struct tm* output) {
+#if defined(_WIN32)
+  return localtime_s(output, &epoch) == 0;
+#else
+  return localtime_r(&epoch, output) != nullptr;
+#endif
+}
+
+bool safeGmtime(time_t epoch, struct tm* output) {
+#if defined(_WIN32)
+  return gmtime_s(output, &epoch) == 0;
+#else
+  return gmtime_r(&epoch, output) != nullptr;
+#endif
+}
+
+SolarSceneData calculateSolarScene(const struct tm* localTime, bool timeValid) {
+  SolarSceneData scene = {};
+  if (!gSolarLocationValid || !timeValid || localTime == nullptr) return scene;
+
+  scene.minute = localTime->tm_hour * 60.0 + localTime->tm_min +
+                 localTime->tm_sec / 60.0;
+  const int year = localTime->tm_year + 1900;
+  const int month = localTime->tm_mon + 1;
+  const int day = localTime->tm_mday;
+  const int dateKey = year * 512 + month * 32 + day;
+
+  if (!gCachedSolarValid || dateKey != gCachedDateKey ||
+      gCachedOffsetSeconds != gLocalUtcOffsetSeconds ||
+      gCachedLatitude != gSolarLatitude || gCachedLongitude != gSolarLongitude) {
+    gCachedDateKey = dateKey;
+    gCachedOffsetSeconds = gLocalUtcOffsetSeconds;
+    gCachedLatitude = gSolarLatitude;
+    gCachedLongitude = gSolarLongitude;
+    const double todayOffset = gLocalUtcOffsetSeconds / 3600.0;
+    gCachedToday = solarTimes(gSolarLatitude, gSolarLongitude, year, month, day,
+                              todayOffset);
+
+    struct tm nextNoon = *localTime;
+    nextNoon.tm_hour = 12;
+    nextNoon.tm_min = 0;
+    nextNoon.tm_sec = 0;
+    ++nextNoon.tm_mday;
+    nextNoon.tm_isdst = -1;
+    const time_t nextNoonEpoch = mktime(&nextNoon);
+    struct tm nextLocal = {};
+    struct tm nextUtc = {};
+    double tomorrowOffset = todayOffset;
+    if (nextNoonEpoch != static_cast<time_t>(-1) &&
+        safeLocaltime(nextNoonEpoch, &nextLocal) &&
+        safeGmtime(nextNoonEpoch, &nextUtc)) {
+      const int64_t offset = civilSeconds(nextLocal) - civilSeconds(nextUtc);
+      if (offset >= -14 * 3600 && offset <= 14 * 3600)
+        tomorrowOffset = offset / 3600.0;
+    }
+    gCachedTomorrow = solarTimes(gSolarLatitude, gSolarLongitude,
+        nextLocal.tm_year > 0 ? nextLocal.tm_year + 1900 : year,
+        nextLocal.tm_year > 0 ? nextLocal.tm_mon + 1 : (month == 12 ? 1 : month + 1),
+        nextLocal.tm_year > 0 ? nextLocal.tm_mday : (day == 31 ? 1 : day + 1),
+        tomorrowOffset);
+    gCachedSolarValid = gCachedToday.valid;
+  }
+
+  if (!gCachedSolarValid) return scene;
+  scene.valid = true;
+  scene.sunrise = gCachedToday.sunriseMinute;
+  scene.sunset = gCachedToday.sunsetMinute;
+  scene.nextSunrise = gCachedTomorrow.valid ? gCachedTomorrow.sunriseMinute
+                                            : scene.sunrise;
+  const int minute = static_cast<int>(scene.minute);
+  scene.daytime = minute >= scene.sunrise && minute < scene.sunset;
+  const int riseDistance = abs(minute - scene.sunrise);
+  const int setDistance = abs(minute - scene.sunset);
+  scene.twilight = riseDistance <= 60 || setDistance <= 60;
+  scene.moonVisible = !scene.daytime && gCachedTomorrow.valid;
+  return scene;
+}
+
+uint16_t skyColorAt(const SolarSceneData& scene, int16_t y) {
+  if (scene.twilight)
+    return y < 86 ? kSkyTwilightTop : kSkyTwilightHorizon;
+  if (scene.daytime)
+    return y < 86 ? kSkyDayTop : kSkyDayHorizon;
+  return y < 86 ? kSkyNightTop : kSkyNightHorizon;
+}
+
+void drawStars(Adafruit_GFX& display) {
+  static const int16_t stars[][2] = {
+      {15, 17}, {39, 38}, {61, 13}, {84, 31}, {108, 19}, {131, 43},
+      {154, 14}, {177, 34}, {201, 20}, {224, 42}, {246, 12}, {271, 29},
+      {296, 18}, {307, 47}, {73, 51}, {260, 53}};
+  for (uint8_t i = 0; i < sizeof(stars) / sizeof(stars[0]); ++i)
+    display.drawPixel(stars[i][0], stars[i][1], kSegmentColor);
+}
+
+void drawSkyAndCelestial(Adafruit_GFX& display, const SolarSceneData& scene) {
+  const uint16_t topColor = skyColorAt(scene, 0);
+  const uint16_t horizonColor = skyColorAt(scene, 100);
+  display.fillRect(0, 0, 320, 86, topColor);
+  display.fillRect(0, 86, 320, 99, horizonColor);
+  if (!scene.daytime && !scene.twilight) drawStars(display);
+
+  if (scene.daytime) {
+    const double dayLength = scene.sunset - scene.sunrise;
+    const double progress = (scene.minute - scene.sunrise) / dayLength;
+    const int x = sunPositionMinute(scene.minute, scene.sunrise, scene.sunset);
+    const int y = 88 - static_cast<int>(lround(sin(kSolarPi * progress) * 55.0));
+    display.drawFastHLine(x - 10, y, 20, kSunColor);
+    display.drawFastVLine(x, y - 10, 20, kSunColor);
+    display.fillCircle(x, y, 7, kSunColor);
+  } else if (scene.moonVisible) {
+    const int duration = positiveMinuteModulo(scene.nextSunrise - scene.sunset);
+    double elapsed = fmod(scene.minute - scene.sunset, 1440.0);
+    if (elapsed < 0.0) elapsed += 1440.0;
+    const double progress = duration > 0 ? elapsed / duration : 0.0;
+    const int x = moonPositionMinute(scene.minute, scene.sunset, scene.nextSunrise);
+    const int y = 88 - static_cast<int>(lround(sin(kSolarPi * progress) * 50.0));
+    display.fillCircle(x, y, 7, kSegmentColor);
+    display.fillCircle(x + 4, y - 3, 7, skyColorAt(scene, y));
+  }
+}
+
+void drawCobblestoneRoad(Adafruit_GFX& display) {
+  display.fillRect(0, 185, 320, 55, kRoadMortar);
+  for (int16_t row = 0; row < 6; ++row) {
+    const int16_t y = 186 + row * 10;
+    const int16_t offset = (row & 1) ? -10 : 0;
+    for (int16_t x = offset; x < 320; x += 20) {
+      const uint8_t shade = static_cast<uint8_t>((row * 3 + (x + 320) / 20) % 3);
+      const uint16_t color = shade == 0 ? kCobbleDark
+                             : shade == 1 ? kCobbleMid : kCobbleLight;
+      display.fillRoundRect(x + 1, y + 1, 18, 8, 3, color);
+      display.drawFastHLine(x + 5, y + 2, 9, kLadderColor);
+    }
+  }
+  display.drawFastHLine(8, 185, 304, kLadderColor);
+}
+
 void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid,
                uint32_t nowMs);
 
 void presentFrame(Adafruit_ILI9341& display, const struct tm* localTime,
                   bool timeValid, uint32_t nowMs) {
+  gSolarScene = calculateSolarScene(localTime, timeValid);
   const bool force = !gFrameValid || gFrameDisplay != &display;
   for (int16_t top = 0; top < kCanvasHeight; top += kStripHeight) {
     gCanvas.top = top;
@@ -535,6 +728,30 @@ void reset() {
   }
 }
 
+void setSolarLocation(double latitude, double longitude) {
+  const bool valid = isfinite(latitude) && isfinite(longitude) &&
+      latitude >= -90.0 && latitude <= 90.0 &&
+      longitude >= -180.0 && longitude <= 180.0;
+  if (valid == gSolarLocationValid &&
+      (!valid || (latitude == gSolarLatitude && longitude == gSolarLongitude)))
+    return;
+  gSolarLocationValid = valid;
+  if (valid) {
+    gSolarLatitude = latitude;
+    gSolarLongitude = longitude;
+  }
+  gCachedSolarValid = false;
+  gFrameValid = false;
+}
+
+void setLocalUtcOffsetSeconds(int32_t offsetSeconds) {
+  if (offsetSeconds < -14 * 3600 || offsetSeconds > 14 * 3600) return;
+  if (offsetSeconds != gLocalUtcOffsetSeconds) {
+    gLocalUtcOffsetSeconds = offsetSeconds;
+    gCachedSolarValid = false;
+  }
+}
+
 void draw(Adafruit_ILI9341& display, const struct tm* localTime, bool timeValid,
           uint32_t nowMs) {
   if (timeValid && localTime != nullptr) updateTime(*localTime, nowMs);
@@ -546,6 +763,10 @@ namespace {
 void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid,
                uint32_t nowMs) {
   display.fillScreen(kBackground);
+  if (gSolarScene.valid) {
+    drawSkyAndCelestial(display, gSolarScene);
+    drawCobblestoneRoad(display);
+  }
   if (gHasMinuteKey) {
     for (uint8_t digit = 0; digit < kDigitCount; ++digit) {
       drawSevenSegmentDigit(display, digit, gVisibleMasks[digit]);
@@ -565,7 +786,7 @@ void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid
   if (gWorkerLadderDigit >= 0) {
     drawWorkerLadder(display, static_cast<uint8_t>(gWorkerLadderDigit));
   }
-  display.drawFastHLine(8, 185, 304, kLadderColor);
+  if (!gSolarScene.valid) display.drawFastHLine(8, 185, 304, kLadderColor);
   drawSegmentCrate(display);
 
   const uint8_t frame = gWorkerWorking

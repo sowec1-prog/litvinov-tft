@@ -20,7 +20,8 @@ reference = build / 'reference.cpp'
 reference.write_bytes(subprocess.check_output(['git','show','6f371aa:firmware/src/worker_clock_saver.cpp'],cwd=ROOT))
 inc = [HERE/'host', ROOT/'firmware/include', ROOT/'firmware/src', a.gfx]
 candidate = reference if a.baseline_red else ROOT/'firmware/src/worker_clock_saver.cpp'
-sources = [(reference,'reference',['/Dworker_clock_saver=reference_clock']), (candidate,'renderer',[]), (a.gfx/'Adafruit_GFX.cpp','gfx',[]),(HERE/'test_render.cpp','test',[])]
+test_extra = ['/DTEST_LEGACY_BASELINE'] if a.baseline_red else []
+sources = [(reference,'reference',['/Dworker_clock_saver=reference_clock']), (candidate,'renderer',[]), (a.gfx/'Adafruit_GFX.cpp','gfx',[]),(HERE/'test_render.cpp','test',test_extra)]
 commands=[]
 for src,name,extra in sources:
     args=['cl','/nologo','/std:c++14','/EHsc','/O2','/DARDUINO=100','/D_CRT_SECURE_NO_WARNINGS',*extra,*['/I'+str(x) for x in inc],'/c',str(src),'/Fo'+str(build/(name+'.obj'))]
