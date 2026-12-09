@@ -6,6 +6,10 @@
 #include <WiFiClientSecure.h>
 #include <mbedtls/sha256.h>
 #include <WiFi.h>
+#include <freertos/FreeRTOS.h>
+#include <freertos/queue.h>
+#include <freertos/semphr.h>
+#include <freertos/task.h>
 #include <WebServer.h>
 #include <DNSServer.h>
 #include <Preferences.h>
@@ -112,6 +116,36 @@ U8G2_FOR_ADAFRUIT_GFX u8g2;
 Adafruit_NeoPixel goalLed(TFT_RGB_LED_COUNT, TFT_RGB_LED_PIN, NEO_GRB + NEO_KHZ800);
 
 enum Screen : uint8_t { HOME, HOCKEY, FOOTBALL };
+enum class NetworkJobType : uint8_t { kSport, kSky, kRemoteOta };
+struct NetworkJob {
+  NetworkJobType type;
+  Screen requestedScreen;
+  bool setupPortalActive;
+};
+struct NetworkResult {
+  NetworkJobType type;
+  Screen requestedScreen;
+  int httpStatus;
+  char* body;
+  size_t bodyLength;
+};
+constexpr BaseType_t NETWORK_WORKER_CORE = 0;
+constexpr UBaseType_t NETWORK_WORKER_PRIORITY = 1;
+static_assert(ARDUINO_RUNNING_CORE == 1,
+              "TFT drawing loop must stay on ESP32-S3 core 1");
+static_assert(NETWORK_WORKER_CORE == 0 &&
+                  NETWORK_WORKER_CORE != ARDUINO_RUNNING_CORE,
+              "Network worker must stay isolated on core 0");
+constexpr uint32_t NETWORK_WORKER_STACK_BYTES = 12288;
+QueueHandle_t networkJobQueue = nullptr;
+QueueHandle_t networkResultQueue = nullptr;
+TaskHandle_t networkWorkerHandle = nullptr;
+SemaphoreHandle_t otaUpdateMutex = nullptr;
+volatile bool localOtaInProgress = false;
+bool networkWorkerReady = false;
+bool sportFetchPending = false;
+bool sportFetchInFlight = false;
+bool skyFetchInFlight = false;
 uint32_t retainedMatchStartEpoch = 0;
 Screen screen = HOME;
 
@@ -237,6 +271,12 @@ void startOta() {
   }
   ArduinoOTA.setHostname(OTA_HOSTNAME);
   ArduinoOTA.setPassword(OTA_PASSWORD);
+  ArduinoOTA.onStart([]() { localOtaInProgress = true; });
+  ArduinoOTA.onEnd([]() { localOtaInProgress = false; });
+  ArduinoOTA.onError([](ota_error_t error) {
+    (void)error;
+    localOtaInProgress = false;
+  });
   ArduinoOTA.begin();
   otaReady = true;
   Serial.printf("OTA ready as %s\n", OTA_HOSTNAME);
@@ -779,8 +819,8 @@ bool isStrictlyNewerFirmwareVersion(const String &candidate, const String &curre
   return candidatePatch > currentPatch;
 }
 
-void checkRemoteFirmwareUpdate() {
-  if (wifiSetupPortalActive) return;
+void checkRemoteFirmwareUpdate(bool setupPortalActive) {
+  if (setupPortalActive) return;
   const String manifestUrl = String(TFT_API_BASE_URL) + "/api/v1/tft/firmware?channel=" + TFT_REMOTE_UPDATE_CHANNEL + "&current=" + TFT_FIRMWARE_VERSION;
   WiFiClientSecure manifestClient;
   manifestClient.setCACert(kRemoteOtaRootCa);
@@ -841,6 +881,96 @@ void checkRemoteFirmwareUpdate() {
   ESP.restart();
 }
 
+bool queueNetworkJob(const NetworkJob& job) {
+  return networkWorkerReady && networkJobQueue != nullptr &&
+      xQueueSend(networkJobQueue, &job, 0) == pdTRUE;
+}
+
+void networkWorkerTask(void* parameter) {
+  (void)parameter;
+  NetworkJob job = {};
+  for (;;) {
+    if (xQueueReceive(networkJobQueue, &job, portMAX_DELAY) != pdTRUE) continue;
+    if (job.type == NetworkJobType::kRemoteOta) {
+      while (localOtaInProgress) vTaskDelay(pdMS_TO_TICKS(250));
+      if (xSemaphoreTake(otaUpdateMutex, portMAX_DELAY) == pdTRUE) {
+        if (!localOtaInProgress)
+          checkRemoteFirmwareUpdate(job.setupPortalActive);
+        xSemaphoreGive(otaUpdateMutex);
+      }
+      continue;
+    }
+
+    NetworkResult result = {job.type, job.requestedScreen, 0, nullptr, 0};
+    HTTPClient http;
+    http.setTimeout(8000);
+    String url;
+    WiFiClientSecure skyClient;
+    bool began = false;
+    if (job.type == NetworkJobType::kSport) {
+      const char* sport = job.requestedScreen == FOOTBALL ? "football" : "hockey";
+      url = String(TFT_API_BASE_URL) + "/api/v1/sport/" + sport;
+      if (job.requestedScreen == FOOTBALL) url += "?team=" TFT_FOOTBALL_TEAM_CODE;
+      began = http.begin(url);
+    } else if (job.type == NetworkJobType::kSky) {
+      skyClient.setCACert(kRemoteOtaRootCa);
+      url = String(TFT_API_BASE_URL) + "/api/v1/tft/sky?channel=sparta";
+      began = http.begin(skyClient, url);
+    }
+
+    if (!began) {
+      result.httpStatus = -1;
+    } else {
+      result.httpStatus = http.GET();
+      if (result.httpStatus == HTTP_CODE_OK) {
+        const String body = http.getString();
+        result.bodyLength = body.length();
+        result.body = static_cast<char*>(malloc(result.bodyLength + 1));
+        if (result.body != nullptr) {
+          memcpy(result.body, body.c_str(), result.bodyLength);
+          result.body[result.bodyLength] = '\0';
+        } else {
+          result.httpStatus = -2;
+          result.bodyLength = 0;
+        }
+      }
+      http.end();
+    }
+    if (xQueueSend(networkResultQueue, &result, portMAX_DELAY) != pdTRUE)
+      free(result.body);
+  }
+}
+
+bool setupNetworkWorker() {
+  networkJobQueue = xQueueCreate(4, sizeof(NetworkJob));
+  networkResultQueue = xQueueCreate(4, sizeof(NetworkResult));
+  otaUpdateMutex = xSemaphoreCreateMutex();
+  if (networkJobQueue == nullptr || networkResultQueue == nullptr ||
+      otaUpdateMutex == nullptr) {
+    if (networkJobQueue != nullptr) vQueueDelete(networkJobQueue);
+    if (networkResultQueue != nullptr) vQueueDelete(networkResultQueue);
+    if (otaUpdateMutex != nullptr) vSemaphoreDelete(otaUpdateMutex);
+    networkJobQueue = nullptr;
+    networkResultQueue = nullptr;
+    otaUpdateMutex = nullptr;
+    return false;
+  }
+  const BaseType_t created = xTaskCreatePinnedToCore(
+      networkWorkerTask, "net_worker", NETWORK_WORKER_STACK_BYTES, nullptr,
+      NETWORK_WORKER_PRIORITY, &networkWorkerHandle, NETWORK_WORKER_CORE);
+  if (created != pdPASS) {
+    vQueueDelete(networkJobQueue);
+    vQueueDelete(networkResultQueue);
+    vSemaphoreDelete(otaUpdateMutex);
+    networkJobQueue = nullptr;
+    networkResultQueue = nullptr;
+    otaUpdateMutex = nullptr;
+    return false;
+  }
+  networkWorkerReady = true;
+  return true;
+}
+
 void loadSkyLocationSettings() {
 #if TFT_WORKER_CLOCK_SCREENSAVER
   skyPreferences.begin("sky", true);
@@ -863,23 +993,9 @@ void loadSkyLocationSettings() {
 #endif
 }
 
-bool refreshSkyLocation() {
+bool applySkyLocationResponse(const char* body) {
 #if TFT_WORKER_CLOCK_SCREENSAVER
-  if (WiFi.status() != WL_CONNECTED || wifiSetupPortalActive) return false;
-  WiFiClientSecure client;
-  client.setCACert(kRemoteOtaRootCa);
-  HTTPClient http;
-  http.setTimeout(8000);
-  const String url = String(TFT_API_BASE_URL) + "/api/v1/tft/sky?channel=sparta";
-  if (!http.begin(client, url)) return false;
-  const int status = http.GET();
-  if (status != HTTP_CODE_OK) {
-    http.end();
-    return false;
-  }
-  const String body = http.getString();
-  http.end();
-
+  if (body == nullptr) return false;
   JsonDocument response;
   if (deserializeJson(response, body) || !(response["available"] | false) ||
       response["latitude"].isNull() || response["longitude"].isNull()) return false;
@@ -906,6 +1022,7 @@ bool refreshSkyLocation() {
   worker_clock_saver::setSolarLocation(latitude, longitude);
   return true;
 #else
+  (void)body;
   return false;
 #endif
 }
@@ -916,16 +1033,21 @@ void updateSkyLocation() {
     skyWifiWasConnected = false;
     return;
   }
+  if (wifiSetupPortalActive) return;
   if (!skyWifiWasConnected) {
     skyWifiWasConnected = true;
     skyFetchAttempted = false;
   }
   const uint32_t interval = skyLocationFetchSucceeded
       ? SKY_LOCATION_REFRESH_MS : SKY_LOCATION_RETRY_MS;
-  if (skyFetchAttempted && millis() - lastSkyFetchAttempt < interval) return;
-  skyFetchAttempted = true;
-  lastSkyFetchAttempt = millis();
-  skyLocationFetchSucceeded = refreshSkyLocation();
+  if (skyFetchInFlight ||
+      (skyFetchAttempted && millis() - lastSkyFetchAttempt < interval)) return;
+  const NetworkJob job = {NetworkJobType::kSky, screen, false};
+  if (queueNetworkJob(job)) {
+    skyFetchAttempted = true;
+    lastSkyFetchAttempt = millis();
+    skyFetchInFlight = true;
+  }
 #endif
 }
 
@@ -937,23 +1059,31 @@ String visibleMatchKey() {
 }
 
 void fetchSelectedSport() {
-  const char *sport = screen == FOOTBALL ? "football" : "hockey";
-  HTTPClient http;
-  String url = String(TFT_API_BASE_URL) + "/api/v1/sport/" + sport;
-  if (screen == FOOTBALL) url += "?team=" TFT_FOOTBALL_TEAM_CODE;
-  http.setTimeout(8000);
-  if (!http.begin(url)) { match.statusText = "CHYBA API"; needsRedraw = true; return; }
-  const int code = http.GET();
-  if (code != HTTP_CODE_OK) { match.statusText = "API HTTP " + String(code); http.end(); needsRedraw = true; return; }
-  const String responseBody = http.getString();
-  http.end();
+  if (screen != HOME) sportFetchPending = true;
+}
+
+void applySportFetch(const NetworkResult& result) {
+  if (result.requestedScreen != screen) return;
+  if (result.httpStatus != HTTP_CODE_OK || result.body == nullptr) {
+    match.statusText = result.httpStatus <= 0
+        ? "CHYBA API" : "API HTTP " + String(result.httpStatus);
+    needsRedraw = true;
+    return;
+  }
   JsonDocument doc;
-  const DeserializationError error = deserializeJson(doc, responseBody);
-  if (error) { match.statusText = "JSON " + String(error.c_str()); needsRedraw = true; return; }
+  const DeserializationError error = deserializeJson(
+      doc, result.body, result.bodyLength);
+  if (error) {
+    match.statusText = "JSON " + String(error.c_str());
+    needsRedraw = true;
+    return;
+  }
+  const char* sport = result.requestedScreen == FOOTBALL ? "football" : "hockey";
   const String beforeRender = visibleMatchKey();
   match.state = doc["state"] | "scheduled";
   match.competition = doc["competition"] | "";
-  match.homeCode = doc["home"]["code"] | (screen == HOCKEY ? "LIT" : TFT_FOOTBALL_TEAM_CODE);
+  match.homeCode = doc["home"]["code"] |
+      (result.requestedScreen == HOCKEY ? "LIT" : TFT_FOOTBALL_TEAM_CODE);
   match.awayCode = doc["away"]["code"] | "?";
   match.homeLogo = doc["home"]["logo"] | match.homeCode;
   match.awayLogo = doc["away"]["logo"] | match.awayCode;
@@ -978,8 +1108,41 @@ void fetchSelectedSport() {
   match.cached = doc["cached"] | false;
   handleGoalCue();
   handleFootballScoreCue();
-  Serial.printf("%s: %s %s-%s %s\n", sport, match.state.c_str(), match.homeCode.c_str(), match.awayCode.c_str(), match.statusText.c_str());
+  Serial.printf("%s: %s %s-%s %s\n", sport, match.state.c_str(),
+                match.homeCode.c_str(), match.awayCode.c_str(),
+                match.statusText.c_str());
   needsRedraw = needsRedraw || beforeRender != visibleMatchKey();
+}
+
+void processNetworkResults() {
+  if (networkResultQueue == nullptr) return;
+  NetworkResult result = {};
+  while (xQueueReceive(networkResultQueue, &result, 0) == pdTRUE) {
+    if (result.type == NetworkJobType::kSport) {
+      sportFetchInFlight = false;
+      if (result.requestedScreen == screen) applySportFetch(result);
+    } else if (result.type == NetworkJobType::kSky) {
+      skyFetchInFlight = false;
+      skyLocationFetchSucceeded = result.httpStatus == HTTP_CODE_OK &&
+          result.body != nullptr && applySkyLocationResponse(result.body);
+    }
+    free(result.body);
+  }
+}
+
+void serviceNetworkRequests() {
+  if (!networkWorkerReady || WiFi.status() != WL_CONNECTED) return;
+  if (screen == HOME) {
+    sportFetchPending = false;
+    return;
+  }
+  if (sportFetchPending && !sportFetchInFlight) {
+    const NetworkJob job = {NetworkJobType::kSport, screen, false};
+    if (queueNetworkJob(job)) {
+      sportFetchPending = false;
+      sportFetchInFlight = true;
+    }
+  }
 }
 
 void openScreen(Screen next) {
@@ -1089,12 +1252,14 @@ void setup() {
   sntp_restart();
   restoreSelectedScreen();
   drawScreen();
+  if (!setupNetworkWorker()) Serial.println("Network worker unavailable; UI remains responsive");
   startWifi();
   bootBacklightRampStarted = millis();
   bootBacklightRampActive = true;
 }
 
 void loop() {
+  processNetworkResults();
   updateBootBacklightRamp();
   updateGoalLed();
   handleTouch();
@@ -1102,16 +1267,27 @@ void loop() {
   if (WiFi.status() == WL_CONNECTED) {
     updateSkyLocation();
     if (!otaReady) startOta();
-    if (otaReady) ArduinoOTA.handle();
-    if (lastRemoteUpdateCheck == 0 || millis() - lastRemoteUpdateCheck >= REMOTE_UPDATE_CHECK_MS) {
-      lastRemoteUpdateCheck = millis();
-      sntp_restart();
-      checkRemoteFirmwareUpdate();
+    if (otaReady) {
+      if (otaUpdateMutex == nullptr) {
+        ArduinoOTA.handle();
+      } else if (xSemaphoreTake(otaUpdateMutex, 0) == pdTRUE) {
+        ArduinoOTA.handle();
+        xSemaphoreGive(otaUpdateMutex);
+      }
+    }
+    if (!wifiSetupPortalActive &&
+        (lastRemoteUpdateCheck == 0 || millis() - lastRemoteUpdateCheck >= REMOTE_UPDATE_CHECK_MS)) {
+      const NetworkJob job = {NetworkJobType::kRemoteOta, screen, wifiSetupPortalActive};
+      if (queueNetworkJob(job)) {
+        lastRemoteUpdateCheck = millis();
+        sntp_restart();
+      }
     }
     const uint32_t pollInterval = match.state == "live" ? POLL_INTERVAL_LIVE_MS : POLL_INTERVAL_OTHER_MS;
-    if (screen != HOME && millis() - lastPoll >= pollInterval) {
+    if (screen != HOME && !sportFetchPending && !sportFetchInFlight &&
+        millis() - lastPoll >= pollInterval) {
       lastPoll = millis();
-      fetchSelectedSport();
+      sportFetchPending = true;
     }
   } else {
     otaReady = false;
@@ -1155,6 +1331,7 @@ void loop() {
     lastTopBarClockCheck = millis();
     if (clockText() != lastTopBarClock) drawTopBar();
   }
+  serviceNetworkRequests();
   if (needsRedraw) drawScreen();
   delay(5);  // Keep OTA/touch responsive while avoiding a busy 240 MHz idle loop.
 }

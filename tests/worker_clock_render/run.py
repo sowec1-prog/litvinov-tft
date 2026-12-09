@@ -16,8 +16,54 @@ p.add_argument('--vcvars', type=Path, default=Path('C:/Program Files (x86)/Micro
 a = p.parse_args()
 build = HERE / 'build'
 build.mkdir(exist_ok=True)
-reference = build / 'reference.cpp'
-reference.write_bytes(subprocess.check_output(['git','show','6f371aa:firmware/src/worker_clock_saver.cpp'],cwd=ROOT))
+reference = build / "reference.cpp"
+reference_source = subprocess.check_output(
+    ['git','show','6f371aa:firmware/src/worker_clock_saver.cpp'],cwd=ROOT
+).decode('utf-8')
+# Keep legacy full-frame painting but align its worker kinematics with the
+# candidate, so intentional time-step fixes do not look like renderer diffs.
+legacy_patrol = """void patrolWorker(uint32_t deltaMs) {
+  const float step = kWorkerSpeedPxPerSecond * deltaMs / 1000.0f;
+  gWorkerY = moveToward(gWorkerY, kWorkerGroundY, step);
+  if (gWorkerX >= kWorkerMaxX && gWorkerDirection > 0) gWorkerDirection = -1;
+  if (gWorkerX <= kWorkerMinX && gWorkerDirection < 0) gWorkerDirection = 1;
+  gWorkerX += gWorkerDirection * step;
+  if (gWorkerX >= kWorkerMaxX) {
+    gWorkerX = kWorkerMaxX;
+    gWorkerDirection = -1;
+  } else if (gWorkerX <= kWorkerMinX) {
+    gWorkerX = kWorkerMinX;
+    gWorkerDirection = 1;
+  }
+  gWorkerFacingLeft = gWorkerDirection < 0;
+}"""
+current_patrol = """void patrolWorker(uint32_t deltaMs) {
+  const double span = static_cast<double>(kWorkerMaxX - kWorkerMinX);
+  const double cycle = 2.0 * span;
+  double phase = gWorkerX - kWorkerMinX;
+  if (gWorkerDirection < 0) phase = cycle - phase;
+  phase = fmod(phase + kWorkerSpeedPxPerSecond * deltaMs / 1000.0, cycle);
+  if (phase < 0.0) phase += cycle;
+
+  if (phase < span) {
+    gWorkerX = static_cast<float>(kWorkerMinX + phase);
+    gWorkerDirection = 1;
+  } else {
+    gWorkerX = static_cast<float>(kWorkerMaxX - (phase - span));
+    gWorkerDirection = -1;
+  }
+  const float verticalStep = kWorkerSpeedPxPerSecond * deltaMs / 1000.0f;
+  gWorkerY = moveToward(gWorkerY, kWorkerGroundY, verticalStep);
+  gWorkerFacingLeft = gWorkerDirection < 0;
+}"""
+if legacy_patrol not in reference_source:
+    raise SystemExit('Pinned legacy patrol code not found; refusing stale comparison')
+reference_source = reference_source.replace(legacy_patrol, current_patrol, 1)
+legacy_cap = "  if (deltaMs > 100) deltaMs = 100;\n"
+if legacy_cap not in reference_source:
+    raise SystemExit('Pinned legacy motion cap not found; refusing stale comparison')
+reference_source = reference_source.replace(legacy_cap, '', 1)
+reference.write_text(reference_source, encoding='utf-8')
 inc = [HERE/'host', ROOT/'firmware/include', ROOT/'firmware/src', a.gfx]
 candidate = reference if a.baseline_red else ROOT/'firmware/src/worker_clock_saver.cpp'
 test_extra = ['/DTEST_LEGACY_BASELINE'] if a.baseline_red else []

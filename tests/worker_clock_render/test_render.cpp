@@ -45,7 +45,8 @@ static void frame(Adafruit_ILI9341& actual, Adafruit_ILI9341& expected,
 }
 #if !defined(TEST_LEGACY_BASELINE)
 static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
-                       uint16_t expectedTopColor, uint32_t now) {
+                       uint16_t expectedTopColor, uint32_t now,
+                       bool expectUniformSky=true) {
  worker_clock_saver::reset(); reference_clock::reset();
  actual.target=nullptr; actual.fillScreen(0x1234); actual.counters();
  worker_clock_saver::setSolarLocation(50.0755,14.4378);
@@ -55,9 +56,25 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
  require(actual.blackouts==0,"solar saver must not blank the display");
  require(actual.bitmaps==30,"solar first frame updates through bounded strips");
  require(actual.pixels[0]==expectedTopColor,"solar phase selects the expected sky");
- require(actual.pixels[0]==actual.pixels[86*320] &&
-         actual.pixels[0]==actual.pixels[196*320],
-         "solar sky stays one color from top to lowered horizon");
+ if (expectUniformSky) {
+  require(actual.pixels[0]==actual.pixels[86*320] &&
+          actual.pixels[0]==actual.pixels[196*320],
+          "uniform solar phases keep one color through the lowered horizon");
+ } else {
+  require(actual.pixels[20*320+310]==0x18C9,
+          "dawn starts with dark indigo at the top edge");
+  require(actual.pixels[70*320+310]==0x98A9,
+          "dawn transitions through the selected magenta band");
+  require(actual.pixels[130*320+310]==0xC800,
+          "dawn transitions through the red-pink band");
+  require(actual.pixels[175*320+310]==0xFB82,
+          "dawn ends in a saturated orange horizon");
+  require(std::find(actual.pixels.begin(),actual.pixels.end(),0xFE62)!=
+          actual.pixels.end(),"twilight sun uses warm gold");
+  const int horizonSunX=t.tm_hour<12 ? 80 : 308;
+  require(actual.pixels[188*320+horizonSunX]==0xFE62,
+          "twilight sun is visible above the road and clear of foreground objects");
+ }
  require(actual.pixels[197*320]==0x2146,
          "shorter cobblestone sidewalk begins lower in frame");
  if(expectedTopColor==0x3BF3) {
@@ -70,7 +87,8 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
           "colon is centered with a narrower digit-to-colon gap");
  }
  static const uint16_t allowed[]={0x0000,0xFFFF,0x7BEF,0x5AEB,0xC800,
-   0x3BF3,0x7A4D,0x1106,0x2146,0x4AAB,0x5B0D,0x6B8F,0xFDE0};
+   0x3BF3,0x98A9,0x1106,0x2146,0x4AAB,0x5B0D,0x6B8F,0xFE62,0xCE79,
+   0x18C9,0xFB82};
  bool hasMortar=false;
  for(uint16_t color:actual.pixels) {
   require(std::find(allowed,allowed+sizeof(allowed)/sizeof(allowed[0]),color)!=
@@ -84,6 +102,105 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
  worker_clock_saver::draw(actual,&t,true,now);
  require(actual.clears==0 && actual.writes==0 && actual.intermediate==0,
          "identical solar frame sends no pixels and has no intermediate colors");
+}
+
+static bool containsColor(const Adafruit_ILI9341& display, uint16_t color) {
+ return std::find(display.pixels.begin(), display.pixels.end(), color) !=
+        display.pixels.end();
+}
+
+static size_t countColor(const Adafruit_ILI9341& display, uint16_t color) {
+ return static_cast<size_t>(std::count(
+     display.pixels.begin(), display.pixels.end(), color));
+}
+
+static size_t countColorInRows(const Adafruit_ILI9341& display,
+                               uint16_t color, int firstY, int lastY) {
+ size_t count=0;
+ for (int y=firstY; y<lastY; ++y)
+  for (int x=0; x<320; ++x)
+   if (display.pixels[y*320+x] == color) ++count;
+ return count;
+}
+
+static void ladderPlacementTest(Adafruit_ILI9341& actual) {
+ worker_clock_saver::reset();
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ worker_clock_saver::setSolarLocation(50.0755,14.4378);
+ worker_clock_saver::setLocalUtcOffsetSeconds(7200);
+ tm t={}; t.tm_year=126; t.tm_mon=5; t.tm_mday=21; t.tm_yday=171;
+ t.tm_isdst=1; t.tm_hour=12; t.tm_min=0;
+ uint32_t now=60000;
+ worker_clock_saver::draw(actual,&t,true,now);
+ t.tm_min=1; now+=140;
+ worker_clock_saver::draw(actual,&t,true,now);
+ bool sawRight=actual.pixels[68*320+281]==0x7BEF;
+ bool sawLeft=false;
+ for(unsigned i=0;i<300 && !sawLeft;++i) {
+  now+=140; actual.counters();
+  worker_clock_saver::draw(actual,&t,true,now);
+  sawRight=sawRight || actual.pixels[68*320+281]==0x7BEF;
+  sawLeft=actual.pixels[68*320+236]==0x7BEF;
+ }
+ require(sawRight,"ladder is placed beside a right-side segment");
+ if (!sawLeft) fprintf(stderr,"ladder samples left=%04X right=%04X now=%u\\n",
+                        actual.pixels[68*320+236],actual.pixels[68*320+281],now);
+ require(sawLeft,"ladder moves beside the left-side segment being handled");
+ for (unsigned i=0;i<3;++i) {
+  now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ }
+ preview(actual,"preview-worker-ladder.ppm");
+}
+
+static void workerBreakTest(Adafruit_ILI9341& actual) {
+ worker_clock_saver::reset();
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ worker_clock_saver::setSolarLocation(50.0755,14.4378);
+ worker_clock_saver::setLocalUtcOffsetSeconds(7200);
+ tm t={}; t.tm_year=126; t.tm_mon=5; t.tm_mday=21; t.tm_yday=171;
+ t.tm_isdst=1; t.tm_hour=12; t.tm_min=0;
+ uint32_t now=1000;
+ worker_clock_saver::draw(actual,&t,true,now);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now+=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(countColor(actual,0xCE79)>=12,
+         "cigarette smoke forms clearly visible multi-pixel puffs");
+ require(countColorInRows(actual,0xFE62,170,198)>=4,
+         "cigarette ember is a visible warm-gold pixel cluster");
+ std::vector<uint16_t> firstBreakFrame(actual.pixels.begin(),actual.pixels.end());
+ preview(actual,"preview-worker-break-0.ppm");
+ now+=350; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(countColor(actual,0xCE79)>=12,
+         "smoke remains visible during the next pause frame");
+ require(actual.pixels!=firstBreakFrame,"smoke plume drifts during the pause");
+ preview(actual,"preview-worker-break-1.ppm");
+ now+=6000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(!containsColor(actual,0xCE79),"cigarette break ends and patrol resumes");
+ preview(actual,"preview-worker-after-break.ppm");
+}
+
+static std::vector<uint16_t> workerImageAfterIntervals(
+    Adafruit_ILI9341& actual, uint32_t intervalMs, unsigned intervalCount) {
+ worker_clock_saver::reset();
+ worker_clock_saver::setSolarLocation(0.0,181.0);
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ tm t={}; t.tm_year=126; t.tm_yday=171; t.tm_hour=12; t.tm_min=0;
+ uint32_t now=1000;
+ worker_clock_saver::draw(actual,&t,true,now);
+ for (unsigned i=0;i<intervalCount;++i) {
+  now+=intervalMs; actual.counters();
+  worker_clock_saver::draw(actual,&t,true,now);
+ }
+ return std::vector<uint16_t>(actual.pixels.begin(),actual.pixels.end());
+}
+
+static void workerElapsedTimeInvariantTest(Adafruit_ILI9341& actual) {
+ const std::vector<uint16_t> regularFrames=
+     workerImageAfterIntervals(actual,140,2);
+ const std::vector<uint16_t> oneMissedFrame=
+     workerImageAfterIntervals(actual,280,1);
+ require(regularFrames==oneMissedFrame,
+         "same elapsed time must produce the same worker position after a missed frame");
 }
 #endif
 int main() {
@@ -133,13 +250,16 @@ int main() {
  #endif
  tm sky={}; sky.tm_year=126; sky.tm_mon=5; sky.tm_mday=21; sky.tm_yday=171;
  sky.tm_isdst=1; sky.tm_hour=4; sky.tm_min=30;
- solarFrame(actual,sky,"preview-sky-dawn.ppm",0x7A4D,50000);
+ solarFrame(actual,sky,"preview-sky-dawn.ppm",0x18C9,50000,false);
  sky.tm_hour=12; sky.tm_min=0;
  solarFrame(actual,sky,"preview-sky-noon.ppm",0x3BF3,50140);
  sky.tm_hour=21; sky.tm_min=30;
- solarFrame(actual,sky,"preview-sky-dusk.ppm",0x7A4D,50280);
+ solarFrame(actual,sky,"preview-sky-dusk.ppm",0x18C9,50280,false);
  sky.tm_hour=0; sky.tm_mday=22; sky.tm_yday=172; sky.tm_min=30;
  solarFrame(actual,sky,"preview-sky-night.ppm",0x1106,50420);
+ ladderPlacementTest(actual);
+ workerBreakTest(actual);
+ workerElapsedTimeInvariantTest(actual);
  #endif
  printf("PASS: %u differential frames; zero physical clears/intermediate-color writes; max steady bitmaps=%u, max steady pixel writes=%u, total steady pixel writes=%llu\n",frames,maxBitmaps,maxWrites,totalWrites);
 }

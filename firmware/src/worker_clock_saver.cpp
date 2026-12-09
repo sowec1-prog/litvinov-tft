@@ -36,19 +36,24 @@ constexpr uint8_t kCrateVisibleSlots = 24;
 constexpr uint32_t kCrateActionDurationMs = 560;
 constexpr uint32_t kWorkDurationMs =
     WORKER_WORK_FRAME_COUNT * WORKER_FRAME_MS * kHammerCyclesPerSegment;
+constexpr uint32_t kWorkerBreakDurationMs = 6000;
+constexpr uint32_t kWorkerBreakIntervalMinMs = 240000;
 constexpr uint16_t kBackground = ILI9341_BLACK;
 constexpr uint16_t kSegmentColor = ILI9341_WHITE;
 constexpr uint16_t kLadderColor = ILI9341_DARKGREY;
 constexpr uint16_t kCrateColor = 0x5AEB;
 constexpr uint16_t kAccentColor = 0xC800;
 constexpr uint16_t kSkyDayColor = 0x3BF3;
-constexpr uint16_t kSkyTwilightColor = 0x7A4D;
+constexpr uint16_t kSkyTwilightColor = 0x98A9;
 constexpr uint16_t kSkyNightColor = 0x1106;
+constexpr uint16_t kDawnUpperColor = 0x18C9;
+constexpr uint16_t kDawnHorizonColor = 0xFB82;
 constexpr uint16_t kRoadMortar = 0x2146;
 constexpr uint16_t kCobbleDark = 0x4AAB;
 constexpr uint16_t kCobbleMid = 0x5B0D;
 constexpr uint16_t kCobbleLight = 0x6B8F;
-constexpr uint16_t kSunColor = 0xFDE0;
+constexpr uint16_t kSunColor = 0xFE62;
+constexpr uint16_t kBreakSmokeColor = 0xCE79;
 constexpr uint8_t kDigitX[kDigitCount] = {31, 82, 202, 253};
 constexpr uint8_t kSolarDigitX[kDigitCount] = {43, 94, 190, 241};
 constexpr bool kLadderOnLeft[kDigitCount] = {false, false, true, false};
@@ -75,7 +80,12 @@ float gWorkerY = kWorkerGroundY;
 int8_t gWorkerDirection = 1;
 bool gWorkerAtLadder = false;
 bool gWorkerFacingLeft = false;
+bool gWorkerLadderOnLeft = false;
 int8_t gWorkerLadderDigit = -1;
+bool gWorkerBreakActive = false;
+bool gWorkerBreakScheduleSet = false;
+uint32_t gWorkerBreakStartedAt = 0;
+uint32_t gWorkerBreakDueAt = 0;
 uint8_t gVisibleMasks[kDigitCount] = {0, 0, 0, 0};
 uint8_t gTargetMasks[kDigitCount] = {0, 0, 0, 0};
 uint8_t gChangeSlots[kBuildSlotCount] = {};
@@ -107,8 +117,17 @@ int16_t segmentCenterX(uint8_t slot) {
   }
 }
 
-int16_t workerLadderX(uint8_t digit) {
-  return kLadderOnLeft[digit]
+bool ladderOnLeftForSlot(uint8_t slot) {
+  const uint8_t digit = slot / kSegmentsPerDigit;
+  const uint8_t segment = slot % kSegmentsPerDigit;
+  if (!gSolarLayoutActive) return kLadderOnLeft[digit];
+  if (segment == 1 || segment == 2) return false;
+  if (segment == 4 || segment == 5) return true;
+  return kLadderOnLeft[digit];
+}
+
+int16_t workerLadderX(uint8_t digit, bool onLeft) {
+  return onLeft
       ? digitXForLayout(digit) - 5
       : digitXForLayout(digit) + kDigitWidth + 2;
 }
@@ -117,10 +136,13 @@ int16_t workerLeftForSlot(uint8_t slot) {
   const uint8_t digit = slot / kSegmentsPerDigit;
   const uint8_t segment = slot % kSegmentsPerDigit;
   if (segment == 3) return segmentCenterX(slot) - kWorkerDisplayWidth / 2;
-  if (kLadderOnLeft[digit]) {
-    return workerLadderX(digit) - kWorkerDisplayWidth - 2;
+  const bool onLeft = ladderOnLeftForSlot(slot);
+  const int16_t ladderX = workerLadderX(digit, onLeft);
+  if (!gSolarLayoutActive) {
+    if (onLeft) return ladderX - kWorkerDisplayWidth - 2;
+    return digit == 3 ? ladderX + 4 : ladderX - 12;
   }
-  return digit == 3 ? workerLadderX(digit) + 4 : workerLadderX(digit) - 12;
+  return onLeft ? ladderX + 4 : ladderX - kWorkerDisplayWidth - 2;
 }
 
 int16_t workerTopForSlot(uint8_t slot) {
@@ -131,10 +153,23 @@ int16_t workerTopForSlot(uint8_t slot) {
   return targetY < kDigitTopY - 2 ? kDigitTopY - 2 : targetY;
 }
 
+uint32_t workerBreakIntervalMs() {
+  return kWorkerBreakIntervalMinMs + (gMinuteKey % 4U) * 60000UL;
+}
+
+bool deadlineReached(uint32_t nowMs, uint32_t deadline) {
+  return static_cast<int32_t>(nowMs - deadline) >= 0;
+}
+
 void beginTransition(const uint8_t targetMasks[kDigitCount], uint32_t minuteKey,
                      uint32_t nowMs) {
   gMinuteKey = minuteKey;
   gHasMinuteKey = true;
+  if (gWorkerBreakActive) {
+    gWorkerBreakActive = false;
+    gWorkerBreakScheduleSet = true;
+    gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
+  }
   gChangeCount = 0;
   gChangeIndex = 0;
   gWorkerWorking = false;
@@ -167,18 +202,22 @@ float moveToward(float current, float target, float step) {
 }
 
 void patrolWorker(uint32_t deltaMs) {
-  const float step = kWorkerSpeedPxPerSecond * deltaMs / 1000.0f;
-  gWorkerY = moveToward(gWorkerY, kWorkerGroundY, step);
-  if (gWorkerX >= kWorkerMaxX && gWorkerDirection > 0) gWorkerDirection = -1;
-  if (gWorkerX <= kWorkerMinX && gWorkerDirection < 0) gWorkerDirection = 1;
-  gWorkerX += gWorkerDirection * step;
-  if (gWorkerX >= kWorkerMaxX) {
-    gWorkerX = kWorkerMaxX;
-    gWorkerDirection = -1;
-  } else if (gWorkerX <= kWorkerMinX) {
-    gWorkerX = kWorkerMinX;
+  const double span = static_cast<double>(kWorkerMaxX - kWorkerMinX);
+  const double cycle = 2.0 * span;
+  double phase = gWorkerX - kWorkerMinX;
+  if (gWorkerDirection < 0) phase = cycle - phase;
+  phase = fmod(phase + kWorkerSpeedPxPerSecond * deltaMs / 1000.0, cycle);
+  if (phase < 0.0) phase += cycle;
+
+  if (phase < span) {
+    gWorkerX = static_cast<float>(kWorkerMinX + phase);
     gWorkerDirection = 1;
+  } else {
+    gWorkerX = static_cast<float>(kWorkerMaxX - (phase - span));
+    gWorkerDirection = -1;
   }
+  const float verticalStep = kWorkerSpeedPxPerSecond * deltaMs / 1000.0f;
+  gWorkerY = moveToward(gWorkerY, kWorkerGroundY, verticalStep);
   gWorkerFacingLeft = gWorkerDirection < 0;
 }
 
@@ -220,11 +259,13 @@ void moveToCrate(float step, uint32_t nowMs, TaskPhase arrivalPhase) {
       gWorkerAtLadder = false;
       gWorkerFacingLeft = false;
       gWorkerLadderDigit = -1;
+      gWorkerLadderOnLeft = false;
     }
     return;
   }
 
   gWorkerLadderDigit = -1;
+  gWorkerLadderOnLeft = false;
   gWorkerY = moveToward(gWorkerY, kWorkerGroundY, step);
   if (gWorkerY != kWorkerGroundY) return;
   gWorkerFacingLeft = gWorkerX > kCrateWorkerX;
@@ -241,8 +282,14 @@ void advanceWorker(uint32_t nowMs) {
   if (gLastMotionAt == 0) gLastMotionAt = nowMs;
   uint32_t deltaMs = nowMs - gLastMotionAt;
   gLastMotionAt = nowMs;
-  if (deltaMs > 100) deltaMs = 100;
   const float step = kWorkerSpeedPxPerSecond * deltaMs / 1000.0f;
+
+  if (gWorkerBreakActive) {
+    if (nowMs - gWorkerBreakStartedAt < kWorkerBreakDurationMs) return;
+    gWorkerBreakActive = false;
+    gWorkerBreakScheduleSet = true;
+    gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
+  }
 
   if (gChangeIndex >= gChangeCount) {
     gTaskPhase = TaskPhase::kIdle;
@@ -253,11 +300,23 @@ void advanceWorker(uint32_t nowMs) {
         gWorkerAtLadder = false;
         gWorkerFacingLeft = false;
         gWorkerLadderDigit = -1;
+        gWorkerLadderOnLeft = false;
         if (gWorkerX >= kWorkerMaxX) gWorkerDirection = -1;
       }
       return;
     }
     gWorkerLadderDigit = -1;
+    gWorkerLadderOnLeft = false;
+    if (gSolarLayoutActive) {
+      if (!gWorkerBreakScheduleSet) {
+        gWorkerBreakScheduleSet = true;
+        gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
+      } else if (deadlineReached(nowMs, gWorkerBreakDueAt)) {
+        gWorkerBreakActive = true;
+        gWorkerBreakStartedAt = nowMs;
+        return;
+      }
+    }
     patrolWorker(deltaMs);
     return;
   }
@@ -303,15 +362,19 @@ void advanceWorker(uint32_t nowMs) {
   const uint8_t digit = slot / kSegmentsPerDigit;
   const uint8_t segment = slot % kSegmentsPerDigit;
   const bool needsLadder = segment != 3;
+  const bool desiredLadderOnLeft = ladderOnLeftForSlot(slot);
   const int16_t targetX = workerLeftForSlot(slot);
   const int16_t targetY = workerTopForSlot(slot);
 
-  if (gWorkerAtLadder && (!needsLadder || digit != gWorkerLadderDigit)) {
+  if (gWorkerAtLadder &&
+      (!needsLadder || digit != gWorkerLadderDigit ||
+       (gSolarLayoutActive && desiredLadderOnLeft != gWorkerLadderOnLeft))) {
     gWorkerY = moveToward(gWorkerY, kWorkerGroundY, step);
     if (gWorkerY == kWorkerGroundY) {
       gWorkerAtLadder = false;
       gWorkerFacingLeft = false;
       gWorkerLadderDigit = -1;
+      gWorkerLadderOnLeft = false;
       if (gWorkerX >= kWorkerMaxX) gWorkerDirection = -1;
     }
     return;
@@ -320,21 +383,23 @@ void advanceWorker(uint32_t nowMs) {
   if (needsLadder) {
     gWorkerLadderDigit = digit;
     if (!gWorkerAtLadder) {
+      gWorkerLadderOnLeft = desiredLadderOnLeft;
       gWorkerFacingLeft = targetX < gWorkerX;
       gWorkerX = moveToward(gWorkerX, targetX, step);
       if (gWorkerX == targetX) {
         gWorkerAtLadder = true;
-        gWorkerFacingLeft = !kLadderOnLeft[digit];
+        gWorkerFacingLeft = !gWorkerLadderOnLeft;
       }
       return;
     }
-    gWorkerFacingLeft = !kLadderOnLeft[digit];
+    gWorkerFacingLeft = !gWorkerLadderOnLeft;
     gWorkerY = moveToward(gWorkerY, targetY, step);
     if (gWorkerY == targetY) startSegmentWork(nowMs);
     return;
   }
 
   gWorkerLadderDigit = -1;
+  gWorkerLadderOnLeft = false;
   gWorkerFacingLeft = targetX < gWorkerX;
   gWorkerX = moveToward(gWorkerX, targetX, step);
   gWorkerY = moveToward(gWorkerY, targetY, step);
@@ -387,8 +452,9 @@ void drawCarriedSegment(Adafruit_GFX& display, int16_t x, int16_t y) {
   }
 }
 
-void drawWorkerLadder(Adafruit_GFX& display, uint8_t digit, int16_t yOffset) {
-  const int16_t x = workerLadderX(digit);
+void drawWorkerLadder(Adafruit_GFX& display, uint8_t digit, bool onLeft,
+                     int16_t yOffset) {
+  const int16_t x = workerLadderX(digit, onLeft);
   const int16_t top = kDigitTopY - 2 + yOffset;
   const int16_t bottom = static_cast<int16_t>(
       kWorkerGroundY + kWorkerDisplayHeight + yOffset);
@@ -415,6 +481,26 @@ void drawWorkerScaled(Adafruit_GFX& display, int16_t x, int16_t y, uint8_t frame
   }
 }
 
+void drawCigaretteBreak(Adafruit_GFX& display, int16_t x, int16_t y,
+                        bool mirrorHorizontally, uint32_t nowMs) {
+  const int16_t handX = mirrorHorizontally ? x + 1 : x + 14;
+  const int16_t cigaretteY = y + 7;
+  const int16_t emberX = mirrorHorizontally ? handX : handX + 3;
+  const int8_t drift = mirrorHorizontally ? -1 : 1;
+  display.drawFastHLine(handX, cigaretteY, 4, kSegmentColor);
+  display.fillRect(emberX - 1, cigaretteY - 1, 2, 2, kSunColor);
+
+  const int16_t smokeX = mirrorHorizontally ? handX : emberX;
+  const int16_t smokeBase = cigaretteY - 4;
+  const uint8_t phase = static_cast<uint8_t>((nowMs / 350U) % 3U);
+  const int8_t sway = phase == 0 ? 0 : (phase == 1 ? 1 : -1);
+  display.fillCircle(smokeX + sway * drift, smokeBase, 2, kBreakSmokeColor);
+  display.fillCircle(smokeX + (sway + 1) * drift, smokeBase - 5, 2,
+                     kBreakSmokeColor);
+  display.fillCircle(smokeX + (sway - 1) * drift, smokeBase - 10, 1,
+                     kBreakSmokeColor);
+}
+
 void prepareInitialTime(const uint8_t targetMasks[kDigitCount], uint32_t minuteKey,
                         uint32_t nowMs) {
   gMinuteKey = minuteKey;
@@ -422,6 +508,10 @@ void prepareInitialTime(const uint8_t targetMasks[kDigitCount], uint32_t minuteK
   gChangeCount = 0;
   gChangeIndex = 0;
   gWorkerWorking = false;
+  gWorkerBreakActive = false;
+  gWorkerBreakScheduleSet = false;
+  gWorkerBreakStartedAt = 0;
+  gWorkerBreakDueAt = 0;
   gTaskPhase = TaskPhase::kIdle;
   gCarryingSegment = false;
   gLastMotionAt = nowMs;
@@ -455,7 +545,8 @@ constexpr int16_t kStripHeight = 8;
 constexpr uint16_t kPalette[] = {
     kBackground, kSegmentColor, kLadderColor, kCrateColor, kAccentColor,
     kSkyDayColor, kSkyTwilightColor, kSkyNightColor, kRoadMortar, kCobbleDark,
-    kCobbleMid, kCobbleLight, kSunColor};
+    kCobbleMid, kCobbleLight, kSunColor, kBreakSmokeColor,
+    kDawnUpperColor, kDawnHorizonColor};
 static_assert(sizeof(kPalette) / sizeof(kPalette[0]) <= 16,
               "Four-bit previous-pixel palette has a maximum of 16 colors");
 uint8_t gPreviousPixels[kCanvasWidth * kCanvasHeight / 2] = {};
@@ -628,17 +719,40 @@ void drawStars(Adafruit_GFX& display) {
 
 void drawSkyAndCelestial(Adafruit_GFX& display, const SolarSceneData& scene) {
   const uint16_t skyColor = skyColorForScene(scene);
-  display.fillRect(0, 0, 320, kSolarRoadTopY, skyColor);
+  const bool dawn = scene.twilight && fabs(scene.minute - scene.sunrise) <= 60.0;
+  const bool dusk = scene.twilight && fabs(scene.minute - scene.sunset) <= 60.0;
+  const bool twilightGradient = dawn || dusk;
+  if (twilightGradient) {
+    display.fillRect(0, 0, 320, 52, kDawnUpperColor);
+    display.fillRect(0, 52, 320, 50, kSkyTwilightColor);
+    display.fillRect(0, 102, 320, 49, kAccentColor);
+    display.fillRect(0, 151, 320, kSolarRoadTopY - 151,
+                     kDawnHorizonColor);
+  } else {
+    display.fillRect(0, 0, 320, kSolarRoadTopY, skyColor);
+  }
   if (!scene.daytime && !scene.twilight) drawStars(display);
 
   if (scene.daytime) {
     const double dayLength = scene.sunset - scene.sunrise;
-    const double progress = (scene.minute - scene.sunrise) / dayLength;
-    const int x = sunPositionMinute(scene.minute, scene.sunrise, scene.sunset);
-    const int y = 100 - static_cast<int>(lround(sin(kSolarPi * progress) * 55.0));
+    const double progress = dayLength > 0.0
+        ? (scene.minute - scene.sunrise) / dayLength : 0.0;
+    const int sunX = sunPositionMinute(scene.minute, scene.sunrise, scene.sunset);
+    const int x = sunX < 12 ? 12 : sunX;
+    const int y = kSolarRoadTopY -
+        static_cast<int>(lround(sin(kSolarPi * progress) * 90.0));
     display.drawFastHLine(x - 10, y, 20, kSunColor);
     display.drawFastVLine(x, y - 10, 20, kSunColor);
     display.fillCircle(x, y, 7, kSunColor);
+    display.fillCircle(x, y, 3, kSegmentColor);
+  } else if (dawn) {
+    // Keep the emerging sun clear of the crate; the road masks its lower half.
+    display.fillCircle(80, kSolarRoadTopY, 10, kSunColor);
+    display.fillCircle(80, kSolarRoadTopY, 4, kSegmentColor);
+  } else if (dusk) {
+    // Mirror the horizon sun as it sets on the right edge.
+    display.fillCircle(308, kSolarRoadTopY, 10, kSunColor);
+    display.fillCircle(308, kSolarRoadTopY, 4, kSegmentColor);
   } else if (scene.moonVisible) {
     const int duration = positiveMinuteModulo(scene.nextSunrise - scene.sunset);
     double elapsed = fmod(scene.minute - scene.sunset, 1440.0);
@@ -724,6 +838,11 @@ void reset() {
   gWorkerAtLadder = false;
   gWorkerFacingLeft = false;
   gWorkerLadderDigit = -1;
+  gWorkerLadderOnLeft = false;
+  gWorkerBreakActive = false;
+  gWorkerBreakScheduleSet = false;
+  gWorkerBreakStartedAt = 0;
+  gWorkerBreakDueAt = 0;
   gChangeCount = 0;
   gChangeIndex = 0;
   gTaskPhase = TaskPhase::kIdle;
@@ -792,19 +911,25 @@ void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid
     display.fillCircle(160, 91 + sceneYOffset, 4, kAccentColor);
     display.fillCircle(160, 130 + sceneYOffset, 4, kAccentColor);
   }
-  if (gWorkerLadderDigit >= 0) {
-    drawWorkerLadder(display, static_cast<uint8_t>(gWorkerLadderDigit), sceneYOffset);
+  if (gWorkerLadderDigit >= 0 && (!gSolarLayoutActive || gWorkerAtLadder)) {
+    drawWorkerLadder(display, static_cast<uint8_t>(gWorkerLadderDigit),
+                     gWorkerLadderOnLeft, sceneYOffset);
   }
   if (!gSolarScene.valid) display.drawFastHLine(8, 185, 304, kLadderColor);
   drawSegmentCrate(display, sceneYOffset);
 
-  const uint8_t frame = gWorkerWorking
-      ? WORKER_WALK_FRAME_COUNT +
-            ((nowMs - gWorkStartedAt) / WORKER_FRAME_MS) % WORKER_WORK_FRAME_COUNT
-      : (nowMs / WORKER_FRAME_MS) % WORKER_WALK_FRAME_COUNT;
+  const uint8_t frame = gWorkerBreakActive
+      ? 0
+      : gWorkerWorking
+          ? WORKER_WALK_FRAME_COUNT +
+                ((nowMs - gWorkStartedAt) / WORKER_FRAME_MS) % WORKER_WORK_FRAME_COUNT
+          : (nowMs / WORKER_FRAME_MS) % WORKER_WALK_FRAME_COUNT;
   const int16_t workerX = static_cast<int16_t>(gWorkerX + 0.5f);
   const int16_t workerY = static_cast<int16_t>(gWorkerY + 0.5f) + sceneYOffset;
   drawWorkerScaled(display, workerX, workerY, frame, gWorkerFacingLeft);
+  if (gWorkerBreakActive) {
+    drawCigaretteBreak(display, workerX, workerY, gWorkerFacingLeft, nowMs);
+  }
   drawCarriedSegment(display, workerX, workerY);
 }
 
