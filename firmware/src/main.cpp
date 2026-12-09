@@ -1229,6 +1229,7 @@ void handleTouch() {
 
 void setup() {
   Serial.begin(115200);
+  Serial.printf("Firmware version: %s\n", TFT_FIRMWARE_VERSION);
   lastUserActivity = millis();
   goalLed.begin();
   clearGoalLed();

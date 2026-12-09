@@ -66,8 +66,17 @@ reference_source = reference_source.replace(legacy_cap, '', 1)
 reference.write_text(reference_source, encoding='utf-8')
 inc = [HERE/'host', ROOT/'firmware/include', ROOT/'firmware/src', a.gfx]
 candidate = reference if a.baseline_red else ROOT/'firmware/src/worker_clock_saver.cpp'
-test_extra = ['/DTEST_LEGACY_BASELINE'] if a.baseline_red else []
-sources = [(reference,'reference',['/Dworker_clock_saver=reference_clock']), (candidate,'renderer',[]), (a.gfx/'Adafruit_GFX.cpp','gfx',[]),(HERE/'test_render.cpp','test',test_extra)]
+candidate_extra = [] if a.baseline_red else ['/DWORKER_CLOCK_RENDER_TEST']
+test_extra = (
+    ['/DTEST_LEGACY_BASELINE', '/DWORKER_CLOCK_RENDER_TEST']
+    if a.baseline_red else ['/DWORKER_CLOCK_RENDER_TEST']
+)
+sources = [
+    (reference, 'reference', ['/Dworker_clock_saver=reference_clock']),
+    (candidate, 'renderer', candidate_extra),
+    (a.gfx/'Adafruit_GFX.cpp', 'gfx', []),
+    (HERE/'test_render.cpp', 'test', test_extra),
+]
 commands=[]
 for src,name,extra in sources:
     args=['cl','/nologo','/std:c++14','/EHsc','/O2','/DARDUINO=100','/D_CRT_SECURE_NO_WARNINGS',*extra,*['/I'+str(x) for x in inc],'/c',str(src),'/Fo'+str(build/(name+'.obj'))]

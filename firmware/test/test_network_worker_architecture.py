@@ -40,6 +40,13 @@ class NetworkWorkerArchitectureTests(unittest.TestCase):
         self.assertRegex(SOURCE, r"xTaskCreatePinnedToCore\s*\(\s*networkWorkerTask")
         self.assertIn("NETWORK_WORKER_CORE = 0", SOURCE)
 
+    def test_boot_prints_the_compiled_firmware_version_to_serial(self):
+        setup = function_body("void setup()")
+        self.assertRegex(
+            setup,
+            r'Serial\.begin\(115200\);\s*Serial\.printf\("Firmware version: %s\\n",\s*TFT_FIRMWARE_VERSION\);',
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

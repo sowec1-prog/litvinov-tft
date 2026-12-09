@@ -152,11 +152,32 @@ static void ladderPlacementTest(Adafruit_ILI9341& actual) {
  preview(actual,"preview-worker-ladder.ppm");
 }
 
-static void workerBreakTest(Adafruit_ILI9341& actual) {
+static void legacyLayoutLadderPlacementTest(Adafruit_ILI9341& actual) {
+ worker_clock_saver::setSegmentAwareLaddersForTest(true);
  worker_clock_saver::reset();
  actual.target=nullptr; actual.fillScreen(0x1234);
- worker_clock_saver::setSolarLocation(50.0755,14.4378);
- worker_clock_saver::setLocalUtcOffsetSeconds(7200);
+ worker_clock_saver::setSolarLocation(1000.0,0.0);
+ tm t={}; t.tm_year=126; t.tm_mon=5; t.tm_mday=21; t.tm_yday=171;
+ t.tm_hour=12; t.tm_min=0;
+ uint32_t now=60000;
+ worker_clock_saver::draw(actual,&t,true,now);
+ t.tm_min=1; now+=140;
+ worker_clock_saver::draw(actual,&t,true,now);
+ bool sawLeft=false;
+ for(unsigned i=0;i<300 && !sawLeft;++i) {
+  now+=140; actual.counters();
+  worker_clock_saver::draw(actual,&t,true,now);
+  sawLeft=actual.pixels[68*320+248]==0x7BEF;
+ }
+ require(sawLeft,
+         "without solar data, a left vertical segment still gets a left-side ladder");
+}
+
+static void workerBreakTest(Adafruit_ILI9341& actual) {
+ worker_clock_saver::setBreaksEnabledForTest(true);
+ worker_clock_saver::reset();
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ worker_clock_saver::setSolarLocation(1000.0,0.0);
  tm t={}; t.tm_year=126; t.tm_mon=5; t.tm_mday=21; t.tm_yday=171;
  t.tm_isdst=1; t.tm_hour=12; t.tm_min=0;
  uint32_t now=1000;
@@ -165,6 +186,8 @@ static void workerBreakTest(Adafruit_ILI9341& actual) {
  now+=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
  require(countColor(actual,0xCE79)>=12,
          "cigarette smoke forms clearly visible multi-pixel puffs");
+ require(countColorInRows(actual,0xCE79,145,162)>=24,
+         "smoke rises clearly above the worker instead of blending into its sprite");
  require(countColorInRows(actual,0xFE62,170,198)>=4,
          "cigarette ember is a visible warm-gold pixel cluster");
  std::vector<uint16_t> firstBreakFrame(actual.pixels.begin(),actual.pixels.end());
@@ -205,6 +228,10 @@ static void workerElapsedTimeInvariantTest(Adafruit_ILI9341& actual) {
 #endif
 int main() {
  Adafruit_ILI9341 actual, expected;
+#if !defined(TEST_LEGACY_BASELINE)
+ worker_clock_saver::setBreaksEnabledForTest(false);
+ worker_clock_saver::setSegmentAwareLaddersForTest(false);
+#endif
  tm t={}; t.tm_year=126; t.tm_yday=341; t.tm_hour=23; t.tm_min=59;
  reset(actual);
  frame(actual,expected,&t,true,1000,true);
@@ -259,6 +286,7 @@ int main() {
  solarFrame(actual,sky,"preview-sky-night.ppm",0x1106,50420);
  ladderPlacementTest(actual);
  workerBreakTest(actual);
+ legacyLayoutLadderPlacementTest(actual);
  workerElapsedTimeInvariantTest(actual);
  #endif
  printf("PASS: %u differential frames; zero physical clears/intermediate-color writes; max steady bitmaps=%u, max steady pixel writes=%u, total steady pixel writes=%llu\n",frames,maxBitmaps,maxWrites,totalWrites);

@@ -84,6 +84,13 @@ bool gWorkerLadderOnLeft = false;
 int8_t gWorkerLadderDigit = -1;
 bool gWorkerBreakActive = false;
 bool gWorkerBreakScheduleSet = false;
+#ifdef WORKER_CLOCK_RENDER_TEST
+bool gWorkerBreaksEnabled = true;
+bool gSegmentAwareLadders = true;
+#else
+constexpr bool gWorkerBreaksEnabled = true;
+constexpr bool gSegmentAwareLadders = true;
+#endif
 uint32_t gWorkerBreakStartedAt = 0;
 uint32_t gWorkerBreakDueAt = 0;
 uint8_t gVisibleMasks[kDigitCount] = {0, 0, 0, 0};
@@ -120,7 +127,8 @@ int16_t segmentCenterX(uint8_t slot) {
 bool ladderOnLeftForSlot(uint8_t slot) {
   const uint8_t digit = slot / kSegmentsPerDigit;
   const uint8_t segment = slot % kSegmentsPerDigit;
-  if (!gSolarLayoutActive) return kLadderOnLeft[digit];
+  if (!gSegmentAwareLadders && !gSolarLayoutActive)
+    return kLadderOnLeft[digit];
   if (segment == 1 || segment == 2) return false;
   if (segment == 4 || segment == 5) return true;
   return kLadderOnLeft[digit];
@@ -307,7 +315,7 @@ void advanceWorker(uint32_t nowMs) {
     }
     gWorkerLadderDigit = -1;
     gWorkerLadderOnLeft = false;
-    if (gSolarLayoutActive) {
+    if (gWorkerBreaksEnabled) {
       if (!gWorkerBreakScheduleSet) {
         gWorkerBreakScheduleSet = true;
         gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
@@ -366,9 +374,11 @@ void advanceWorker(uint32_t nowMs) {
   const int16_t targetX = workerLeftForSlot(slot);
   const int16_t targetY = workerTopForSlot(slot);
 
+  const bool ladderSideChanged = gSegmentAwareLadders
+      ? desiredLadderOnLeft != gWorkerLadderOnLeft
+      : gSolarLayoutActive && desiredLadderOnLeft != gWorkerLadderOnLeft;
   if (gWorkerAtLadder &&
-      (!needsLadder || digit != gWorkerLadderDigit ||
-       (gSolarLayoutActive && desiredLadderOnLeft != gWorkerLadderOnLeft))) {
+      (!needsLadder || digit != gWorkerLadderDigit || ladderSideChanged)) {
     gWorkerY = moveToward(gWorkerY, kWorkerGroundY, step);
     if (gWorkerY == kWorkerGroundY) {
       gWorkerAtLadder = false;
@@ -491,13 +501,14 @@ void drawCigaretteBreak(Adafruit_GFX& display, int16_t x, int16_t y,
   display.fillRect(emberX - 1, cigaretteY - 1, 2, 2, kSunColor);
 
   const int16_t smokeX = mirrorHorizontally ? handX : emberX;
-  const int16_t smokeBase = cigaretteY - 4;
+  const int16_t smokeBase = cigaretteY - 1;
   const uint8_t phase = static_cast<uint8_t>((nowMs / 350U) % 3U);
   const int8_t sway = phase == 0 ? 0 : (phase == 1 ? 1 : -1);
-  display.fillCircle(smokeX + sway * drift, smokeBase, 2, kBreakSmokeColor);
-  display.fillCircle(smokeX + (sway + 1) * drift, smokeBase - 5, 2,
+  display.fillCircle(smokeX + sway * drift, smokeBase - 5, 3,
                      kBreakSmokeColor);
-  display.fillCircle(smokeX + (sway - 1) * drift, smokeBase - 10, 1,
+  display.fillCircle(smokeX + (sway + 1) * drift, smokeBase - 12, 3,
+                     kBreakSmokeColor);
+  display.fillCircle(smokeX + (sway - 1) * drift, smokeBase - 19, 2,
                      kBreakSmokeColor);
 }
 
@@ -854,6 +865,16 @@ void reset() {
     gTargetMasks[digit] = 0;
   }
 }
+
+#ifdef WORKER_CLOCK_RENDER_TEST
+void setBreaksEnabledForTest(bool enabled) {
+  gWorkerBreaksEnabled = enabled;
+}
+
+void setSegmentAwareLaddersForTest(bool enabled) {
+  gSegmentAwareLadders = enabled;
+}
+#endif
 
 void setSolarLocation(double latitude, double longitude) {
   const bool valid = isfinite(latitude) && isfinite(longitude) &&
