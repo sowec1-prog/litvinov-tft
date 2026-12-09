@@ -16,6 +16,7 @@
 #include <SPI.h>
 #include <time.h>
 #include <esp_sntp.h>
+#include <esp_system.h>
 #include <math.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
@@ -143,6 +144,8 @@ TaskHandle_t networkWorkerHandle = nullptr;
 SemaphoreHandle_t otaUpdateMutex = nullptr;
 volatile bool localOtaInProgress = false;
 bool networkWorkerReady = false;
+int lastWifiStatusForLog = -1;
+bool timeSyncReported = false;
 bool sportFetchPending = false;
 bool sportFetchInFlight = false;
 bool skyFetchInFlight = false;
@@ -241,6 +244,46 @@ bool otaConfigured() {
   return strlen(OTA_PASSWORD) >= 12 && strncmp(OTA_PASSWORD, "CHANGE_ME_", 10) != 0;
 }
 
+const char* resetReasonName(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "POWERON";
+    case ESP_RST_EXT: return "EXTERNAL";
+    case ESP_RST_SW: return "SOFTWARE";
+    case ESP_RST_PANIC: return "PANIC";
+    case ESP_RST_INT_WDT: return "INT_WATCHDOG";
+    case ESP_RST_TASK_WDT: return "TASK_WATCHDOG";
+    case ESP_RST_WDT: return "WATCHDOG";
+    case ESP_RST_DEEPSLEEP: return "DEEPSLEEP";
+    case ESP_RST_BROWNOUT: return "BROWNOUT";
+    case ESP_RST_SDIO: return "SDIO";
+    default: return "OTHER";
+  }
+}
+
+const char* configuredTimezonePosix() {
+  return skyTimezonePosix.isEmpty()
+      ? DEFAULT_TIMEZONE_POSIX : skyTimezonePosix.c_str();
+}
+
+void logWifiStateChange() {
+  const int status = static_cast<int>(WiFi.status());
+  if (status == lastWifiStatusForLog) return;
+  lastWifiStatusForLog = status;
+  const char* name = status == WL_CONNECTED ? "connected"
+      : status == WL_CONNECT_FAILED ? "connect-failed"
+      : status == WL_CONNECTION_LOST ? "connection-lost" : "not-connected";
+  Serial.printf("[WIFI] state=%s code=%d\n", name, status);
+}
+
+void logTimeSyncIfReady() {
+  if (timeSyncReported) return;
+  time_t epoch = 0;
+  time(&epoch);
+  if (epoch < 1700000000) return;
+  timeSyncReported = true;
+  Serial.printf("[TIME] ntp=sync tz_posix=%s\n", configuredTimezonePosix());
+}
+
 void writeBacklight(uint8_t percent) {
   ledcWrite(0, map(constrain(percent, 0, 100), 0, 100, 0, 255));
 }
@@ -264,7 +307,7 @@ void updateBootBacklightRamp() {
 void startOta() {
   if (!otaConfigured()) {
     if (!otaConfigReported) {
-      Serial.println("OTA disabled: configure local OTA_PASSWORD");
+      Serial.println("[OTA] local-arduinoota=disabled reason=not-configured");
       otaConfigReported = true;
     }
     return;
@@ -279,7 +322,7 @@ void startOta() {
   });
   ArduinoOTA.begin();
   otaReady = true;
-  Serial.printf("OTA ready as %s\n", OTA_HOSTNAME);
+  Serial.printf("[OTA] local-arduinoota=ready host=%s\n", OTA_HOSTNAME);
 }
 
 void startWifi() {
@@ -300,11 +343,13 @@ void startWifi() {
   WiFi.setSleep(true);
   if (forceWifiSetup) {
     wifiConnectStarted = millis() - WIFI_SETUP_DELAY_MS;
+    Serial.println("[WIFI] setup=portal-pending");
     return;
   }
   if (!savedWifiSsid.isEmpty()) WiFi.begin(savedWifiSsid.c_str(), savedWifiPassword.c_str());
   else WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
   wifiConnectStarted = millis();
+  Serial.println("[WIFI] connection=started");
 }
 
 void showWifiSetupPage() {
@@ -356,6 +401,7 @@ void startWifiSetupPortal() {
   wifiSetupPortalActive = true;
   match.statusText = "WIFI: 192.168.4.1";
   needsRedraw = true;
+  Serial.println("[WIFI] state=setup-portal");
   Serial.printf("Wi-Fi setup portal: %s / 192.168.4.1\n", TFT_SETUP_AP_SSID);
 }
 
@@ -820,33 +866,61 @@ bool isStrictlyNewerFirmwareVersion(const String &candidate, const String &curre
 }
 
 void checkRemoteFirmwareUpdate(bool setupPortalActive) {
-  if (setupPortalActive) return;
+  if (setupPortalActive) {
+    Serial.println("[OTA] check=skipped reason=setup-portal");
+    return;
+  }
+  Serial.printf("[OTA] check=started channel=%s version=%s\n",
+                TFT_REMOTE_UPDATE_CHANNEL, TFT_FIRMWARE_VERSION);
   const String manifestUrl = String(TFT_API_BASE_URL) + "/api/v1/tft/firmware?channel=" + TFT_REMOTE_UPDATE_CHANNEL + "&current=" + TFT_FIRMWARE_VERSION;
   WiFiClientSecure manifestClient;
   manifestClient.setCACert(kRemoteOtaRootCa);
   HTTPClient manifestHttp;
   manifestHttp.setTimeout(12000);
-  if (!manifestHttp.begin(manifestClient, manifestUrl)) return;
+  if (!manifestHttp.begin(manifestClient, manifestUrl)) {
+    Serial.println("[OTA] check=failed stage=manifest-connect");
+    return;
+  }
   const int manifestCode = manifestHttp.GET();
-  if (manifestCode != HTTP_CODE_OK) { manifestHttp.end(); return; }
+  if (manifestCode != HTTP_CODE_OK) {
+    Serial.printf("[OTA] check=failed stage=manifest http=%d\n", manifestCode);
+    manifestHttp.end();
+    return;
+  }
   JsonDocument manifest;
   const DeserializationError manifestError = deserializeJson(manifest, manifestHttp.getString());
   manifestHttp.end();
-  if (manifestError || !(manifest["available"] | false)) return;
+  if (manifestError) {
+    Serial.println("[OTA] check=failed stage=manifest-json");
+    return;
+  }
+  if (!(manifest["available"] | false)) {
+    Serial.println("[OTA] check=current");
+    return;
+  }
   const String version = manifest["version"] | "";
   const String binaryUrl = manifest["url"] | "";
   const String expectedSha256 = manifest["sha256"] | "";
+  Serial.printf("[OTA] update=available version=%s\n", version.c_str());
   if (version.isEmpty() || !isStrictlyNewerFirmwareVersion(version, TFT_FIRMWARE_VERSION) ||
-      binaryUrl.indexOf("https://") != 0 || expectedSha256.length() != 64) return;
+      binaryUrl.indexOf("https://") != 0 || expectedSha256.length() != 64) {
+    Serial.println("[OTA] update=rejected reason=invalid-manifest");
+    return;
+  }
 
   WiFiClientSecure firmwareClient;
   firmwareClient.setCACert(kRemoteOtaRootCa);
   HTTPClient firmwareHttp;
   firmwareHttp.setTimeout(20000);
-  if (!firmwareHttp.begin(firmwareClient, binaryUrl)) return;
+  if (!firmwareHttp.begin(firmwareClient, binaryUrl)) {
+    Serial.println("[OTA] update=failed stage=firmware-connect");
+    return;
+  }
   const int firmwareCode = firmwareHttp.GET();
   const int contentLength = firmwareHttp.getSize();
   if (firmwareCode != HTTP_CODE_OK || contentLength <= 0 || !Update.begin(contentLength, U_FLASH)) {
+    Serial.printf("[OTA] update=failed stage=download http=%d bytes=%d\n",
+                  firmwareCode, contentLength);
     firmwareHttp.end();
     return;
   }
@@ -873,9 +947,10 @@ void checkRemoteFirmwareUpdate(bool setupPortalActive) {
   for (uint8_t i = 0; i < sizeof(digest); ++i) snprintf(actualSha256 + i * 2, 3, "%02x", digest[i]);
   if (writeFailed || remaining != 0 || expectedSha256 != actualSha256 || !Update.end(true)) {
     Update.abort();
-    Serial.println("Remote firmware update rejected");
+    Serial.println("[OTA] update=rejected integrity=failed");
     return;
   }
+  Serial.printf("[OTA] sha256=verified installing=%s\n", version.c_str());
   Serial.printf("Installing remote firmware %s for %s\n", version.c_str(), TFT_REMOTE_UPDATE_CHANNEL);
   delay(250);
   ESP.restart();
@@ -1230,6 +1305,13 @@ void handleTouch() {
 void setup() {
   Serial.begin(115200);
   Serial.printf("Firmware version: %s\n", TFT_FIRMWARE_VERSION);
+  Serial.printf("[BOOT] channel=%s reset=%s\n",
+                TFT_REMOTE_UPDATE_CHANNEL, resetReasonName(esp_reset_reason()));
+  Serial.printf("[HW] chip=%s cores=%u flash_mb=%u psram_bytes=%u psram=%s\n",
+                ESP.getChipModel(), static_cast<unsigned>(ESP.getChipCores()),
+                static_cast<unsigned>(ESP.getFlashChipSize() / (1024UL * 1024UL)),
+                static_cast<unsigned>(ESP.getPsramSize()),
+                psramFound() ? "OK" : "not-found");
   lastUserActivity = millis();
   goalLed.begin();
   clearGoalLed();
@@ -1237,6 +1319,7 @@ void setup() {
   SPI.begin(TFT_SCK_PIN, TFT_MISO_PIN, TFT_MOSI_PIN, TFT_CS_PIN);
   tft.begin(40000000);
   tft.setRotation(1);
+  Serial.println("[DISPLAY] driver=ILI9341 begin=done rotation=1");
   ledcSetup(0, 5000, 8);
   ledcAttachPin(TFT_BACKLIGHT_PIN, 0);
   // Keep the TFT dark through the ESP/Wi-Fi startup peak, then raise it gradually.
@@ -1245,21 +1328,30 @@ void setup() {
   touch.setRotation(1);
   u8g2.begin(tft);
   loadSkyLocationSettings();
-  const char* timezone = skyTimezonePosix.isEmpty()
-      ? DEFAULT_TIMEZONE_POSIX : skyTimezonePosix.c_str();
+  const char* timezone = configuredTimezonePosix();
   configTzTime(timezone, "pool.ntp.org", "time.nist.gov");
+  Serial.printf("[TIME] ntp=started tz_posix=%s\n", timezone);
   // Keep the RTC accurate without an hourly NTP wake-up: sync at boot, then with the daily OTA check.
   sntp_set_sync_interval(REMOTE_UPDATE_CHECK_MS);
   sntp_restart();
   restoreSelectedScreen();
   drawScreen();
-  if (!setupNetworkWorker()) Serial.println("Network worker unavailable; UI remains responsive");
+  const bool netReady = setupNetworkWorker();
+  Serial.printf("[RTOS] ui_core=%d network_core=%d queues=%s worker=%s\n",
+                xPortGetCoreID(), NETWORK_WORKER_CORE,
+                networkJobQueue != nullptr && networkResultQueue != nullptr && otaUpdateMutex != nullptr
+                    ? "OK" : "FAILED",
+                netReady ? "OK" : "FAILED");
+  if (!netReady) Serial.println("Network worker unavailable; UI remains responsive");
   startWifi();
   bootBacklightRampStarted = millis();
   bootBacklightRampActive = true;
+  Serial.println("[READY] setup=complete");
 }
 
 void loop() {
+  logWifiStateChange();
+  logTimeSyncIfReady();
   processNetworkResults();
   updateBootBacklightRamp();
   updateGoalLed();
@@ -1281,6 +1373,8 @@ void loop() {
       const NetworkJob job = {NetworkJobType::kRemoteOta, screen, wifiSetupPortalActive};
       if (queueNetworkJob(job)) {
         lastRemoteUpdateCheck = millis();
+        Serial.printf("[OTA] check=queued channel=%s version=%s\n",
+                      TFT_REMOTE_UPDATE_CHANNEL, TFT_FIRMWARE_VERSION);
         sntp_restart();
       }
     }

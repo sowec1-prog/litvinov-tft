@@ -123,6 +123,14 @@ static size_t countColorInRows(const Adafruit_ILI9341& display,
  return count;
 }
 
+static int workerLeftmostWhiteX(const Adafruit_ILI9341& display) {
+ int left = 320;
+ for (int y=164; y<184; ++y)
+  for (int x=48; x<320; ++x)
+   if (display.pixels[y*320+x] == 0xFFFF) left = std::min(left,x);
+ return left;
+}
+
 static void ladderPlacementTest(Adafruit_ILI9341& actual) {
  worker_clock_saver::reset();
  actual.target=nullptr; actual.fillScreen(0x1234);
@@ -218,6 +226,7 @@ static std::vector<uint16_t> workerImageAfterIntervals(
 }
 
 static void workerElapsedTimeInvariantTest(Adafruit_ILI9341& actual) {
+ worker_clock_saver::setTaskAwareMotionForTest(true);
  const std::vector<uint16_t> regularFrames=
      workerImageAfterIntervals(actual,140,2);
  const std::vector<uint16_t> oneMissedFrame=
@@ -225,12 +234,42 @@ static void workerElapsedTimeInvariantTest(Adafruit_ILI9341& actual) {
  require(regularFrames==oneMissedFrame,
          "same elapsed time must produce the same worker position after a missed frame");
 }
+
+static void taskAwareWorkerMotionTest(Adafruit_ILI9341& actual) {
+ worker_clock_saver::setTaskAwareMotionForTest(true);
+ worker_clock_saver::setBreaksEnabledForTest(false);
+ worker_clock_saver::setSolarLocation(1000.0,0.0);
+ tm t={}; t.tm_year=126; t.tm_yday=171; t.tm_hour=12; t.tm_min=0;
+ uint32_t now=1000;
+ worker_clock_saver::reset();
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ worker_clock_saver::draw(actual,&t,true,now);
+ const int walkStart=workerLeftmostWhiteX(actual);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ const int normalWalkDelta=workerLeftmostWhiteX(actual)-walkStart;
+ preview(actual,"preview-worker-normal-walk.ppm");
+ require(normalWalkDelta>=0 && normalWalkDelta<=9,
+         "ordinary patrol uses a slow normal-walking pace");
+
+ worker_clock_saver::reset(); actual.target=nullptr; actual.fillScreen(0x1234);
+ now=1000; t.tm_min=0;
+ worker_clock_saver::draw(actual,&t,true,now);
+ now+=2000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ t.tm_min=1; now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ const int taskStart=workerLeftmostWhiteX(actual);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ const int taskEnd=workerLeftmostWhiteX(actual);
+ preview(actual,"preview-worker-segment-run.ppm");
+ require(taskStart-taskEnd>=12 || taskEnd-taskStart>=12,
+         "segment-change travel keeps a fast running pace");
+}
 #endif
 int main() {
  Adafruit_ILI9341 actual, expected;
 #if !defined(TEST_LEGACY_BASELINE)
  worker_clock_saver::setBreaksEnabledForTest(false);
  worker_clock_saver::setSegmentAwareLaddersForTest(false);
+ worker_clock_saver::setTaskAwareMotionForTest(false);
 #endif
  tm t={}; t.tm_year=126; t.tm_yday=341; t.tm_hour=23; t.tm_min=59;
  reset(actual);
@@ -287,6 +326,7 @@ int main() {
  ladderPlacementTest(actual);
  workerBreakTest(actual);
  legacyLayoutLadderPlacementTest(actual);
+ taskAwareWorkerMotionTest(actual);
  workerElapsedTimeInvariantTest(actual);
  #endif
  printf("PASS: %u differential frames; zero physical clears/intermediate-color writes; max steady bitmaps=%u, max steady pixel writes=%u, total steady pixel writes=%llu\n",frames,maxBitmaps,maxWrites,totalWrites);

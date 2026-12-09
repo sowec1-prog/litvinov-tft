@@ -22,7 +22,10 @@ constexpr int16_t kSolarRoadHeight = 43;
 constexpr float kWorkerGroundY = 164.0f;
 constexpr float kWorkerMinX = 48.0f;
 constexpr float kWorkerMaxX = 297.0f;
-constexpr float kWorkerSpeedPxPerSecond = 120.0f;
+constexpr float kWorkerPatrolSpeedPxPerSecond = 32.0f;
+constexpr float kWorkerTaskSpeedPxPerSecond = 120.0f;
+constexpr uint16_t kWorkerPatrolFrameMs = 280;
+constexpr uint16_t kWorkerRunFrameMs = 90;
 constexpr uint8_t kHammerCyclesPerSegment = 1;
 constexpr int16_t kCrateX = 4;
 constexpr int16_t kCrateTopY = 164;
@@ -87,9 +90,11 @@ bool gWorkerBreakScheduleSet = false;
 #ifdef WORKER_CLOCK_RENDER_TEST
 bool gWorkerBreaksEnabled = true;
 bool gSegmentAwareLadders = true;
+bool gTaskAwareMotion = true;
 #else
 constexpr bool gWorkerBreaksEnabled = true;
 constexpr bool gSegmentAwareLadders = true;
+constexpr bool gTaskAwareMotion = true;
 #endif
 uint32_t gWorkerBreakStartedAt = 0;
 uint32_t gWorkerBreakDueAt = 0;
@@ -210,11 +215,13 @@ float moveToward(float current, float target, float step) {
 }
 
 void patrolWorker(uint32_t deltaMs) {
+  const float speed = gTaskAwareMotion
+      ? kWorkerPatrolSpeedPxPerSecond : kWorkerTaskSpeedPxPerSecond;
   const double span = static_cast<double>(kWorkerMaxX - kWorkerMinX);
   const double cycle = 2.0 * span;
   double phase = gWorkerX - kWorkerMinX;
   if (gWorkerDirection < 0) phase = cycle - phase;
-  phase = fmod(phase + kWorkerSpeedPxPerSecond * deltaMs / 1000.0, cycle);
+  phase = fmod(phase + speed * deltaMs / 1000.0, cycle);
   if (phase < 0.0) phase += cycle;
 
   if (phase < span) {
@@ -224,7 +231,7 @@ void patrolWorker(uint32_t deltaMs) {
     gWorkerX = static_cast<float>(kWorkerMaxX - (phase - span));
     gWorkerDirection = -1;
   }
-  const float verticalStep = kWorkerSpeedPxPerSecond * deltaMs / 1000.0f;
+  const float verticalStep = speed * deltaMs / 1000.0f;
   gWorkerY = moveToward(gWorkerY, kWorkerGroundY, verticalStep);
   gWorkerFacingLeft = gWorkerDirection < 0;
 }
@@ -290,7 +297,10 @@ void advanceWorker(uint32_t nowMs) {
   if (gLastMotionAt == 0) gLastMotionAt = nowMs;
   uint32_t deltaMs = nowMs - gLastMotionAt;
   gLastMotionAt = nowMs;
-  const float step = kWorkerSpeedPxPerSecond * deltaMs / 1000.0f;
+  const bool segmentTaskActive = gChangeIndex < gChangeCount;
+  const float speed = !gTaskAwareMotion || segmentTaskActive
+      ? kWorkerTaskSpeedPxPerSecond : kWorkerPatrolSpeedPxPerSecond;
+  const float step = speed * deltaMs / 1000.0f;
 
   if (gWorkerBreakActive) {
     if (nowMs - gWorkerBreakStartedAt < kWorkerBreakDurationMs) return;
@@ -874,6 +884,10 @@ void setBreaksEnabledForTest(bool enabled) {
 void setSegmentAwareLaddersForTest(bool enabled) {
   gSegmentAwareLadders = enabled;
 }
+
+void setTaskAwareMotionForTest(bool enabled) {
+  gTaskAwareMotion = enabled;
+}
 #endif
 
 void setSolarLocation(double latitude, double longitude) {
@@ -939,12 +953,16 @@ void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid
   if (!gSolarScene.valid) display.drawFastHLine(8, 185, 304, kLadderColor);
   drawSegmentCrate(display, sceneYOffset);
 
+  const bool runningToChange = gTaskAwareMotion &&
+      gChangeIndex < gChangeCount && !gWorkerWorking;
+  const uint32_t walkFrameMs = !gTaskAwareMotion ? WORKER_FRAME_MS
+      : (runningToChange ? kWorkerRunFrameMs : kWorkerPatrolFrameMs);
   const uint8_t frame = gWorkerBreakActive
       ? 0
       : gWorkerWorking
           ? WORKER_WALK_FRAME_COUNT +
                 ((nowMs - gWorkStartedAt) / WORKER_FRAME_MS) % WORKER_WORK_FRAME_COUNT
-          : (nowMs / WORKER_FRAME_MS) % WORKER_WALK_FRAME_COUNT;
+          : (nowMs / walkFrameMs) % WORKER_WALK_FRAME_COUNT;
   const int16_t workerX = static_cast<int16_t>(gWorkerX + 0.5f);
   const int16_t workerY = static_cast<int16_t>(gWorkerY + 0.5f) + sceneYOffset;
   drawWorkerScaled(display, workerX, workerY, frame, gWorkerFacingLeft);

@@ -47,6 +47,33 @@ class NetworkWorkerArchitectureTests(unittest.TestCase):
             r'Serial\.begin\(115200\);\s*Serial\.printf\("Firmware version: %s\\n",\s*TFT_FIRMWARE_VERSION\);',
         )
 
+    def test_boot_reports_reset_hardware_display_and_worker_status(self):
+        setup = function_body("void setup()")
+        self.assertIn("resetReasonName(esp_reset_reason())", setup)
+        self.assertIn("ESP.getChipModel()", setup)
+        self.assertIn("psramFound()", setup)
+        self.assertIn("[DISPLAY]", setup)
+        self.assertIn("[RTOS]", setup)
+        self.assertIn("[TIME] ntp=started", setup)
+
+    def test_runtime_reports_wifi_time_and_remote_ota_outcomes(self):
+        loop = function_body("void loop()")
+        ota = function_body("void checkRemoteFirmwareUpdate(")
+        self.assertIn("logWifiStateChange()", loop)
+        self.assertIn("logTimeSyncIfReady()", loop)
+        self.assertIn("[OTA] check=started", ota)
+        self.assertIn("[OTA] check=current", ota)
+        self.assertIn("[OTA] sha256=verified", ota)
+
+    def test_serial_diagnostics_never_print_credentials(self):
+        for line in SOURCE.splitlines():
+            if "Serial." in line:
+                for secret_name in (
+                    "savedWifiSsid.c_str()", "savedWifiPassword.c_str()",
+                    "OTA_PASSWORD,", "TFT_SETUP_AP_PASSWORD,"
+                ):
+                    self.assertNotIn(secret_name, line)
+
 
 if __name__ == "__main__":
     unittest.main()

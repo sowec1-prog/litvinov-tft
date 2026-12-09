@@ -12,6 +12,7 @@ void reset();
 #ifdef WORKER_CLOCK_RENDER_TEST
 void setBreaksEnabledForTest(bool enabled);
 void setSegmentAwareLaddersForTest(bool enabled);
+void setTaskAwareMotionForTest(bool enabled);
 #endif
 void setSolarLocation(double latitude, double longitude);
 void setLocalUtcOffsetSeconds(int32_t offsetSeconds);
