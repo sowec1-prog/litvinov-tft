@@ -5,6 +5,14 @@
 namespace worker_clock_saver {
 
 constexpr double kSolarPi = 3.14159265358979323846;
+constexpr int kCelestialPathMinX = 12;
+constexpr int kCelestialPathMaxX = 308;
+constexpr int kCelestialArcTopY = 18;
+constexpr int kCelestialArcBottomY = 58;
+constexpr int kSolarDigitTopY = 70;
+constexpr int kSunVerticalExtent = 10;
+static_assert(kCelestialArcBottomY + kSunVerticalExtent < kSolarDigitTopY,
+              "Celestial sprites must remain above the solar clock digits");
 
 struct SolarTimes {
   bool valid;
@@ -15,6 +23,16 @@ struct SolarTimes {
 inline int positiveMinuteModulo(int value) {
   int result = value % 1440;
   return result < 0 ? result + 1440 : result;
+}
+
+// A shallow arc centered entirely above the solar clock digit area.
+inline int celestialArcY(double progress) {
+  if (!isfinite(progress)) progress = 0.0;
+  if (progress < 0.0) progress = 0.0;
+  if (progress > 1.0) progress = 1.0;
+  const double height = kCelestialArcBottomY - kCelestialArcTopY;
+  return kCelestialArcBottomY -
+      static_cast<int>(lround(sin(kSolarPi * progress) * height));
 }
 
 // NOAA's compact sunrise/sunset approximation; timezone offset is local UTC
@@ -79,19 +97,21 @@ inline SolarTimes solarTimes(double latitude, double longitude, int year,
 }
 
 inline int sunPositionMinute(double minute, int sunrise, int sunset) {
-  if (minute <= sunrise) return 0;
-  if (minute >= sunset || sunset <= sunrise) return 320;
-  return static_cast<int>(lround((minute - sunrise) * 320.0 /
-                                 (sunset - sunrise)));
+  if (sunset <= sunrise || minute >= sunset) return kCelestialPathMaxX;
+  if (minute <= sunrise) return kCelestialPathMinX;
+  return kCelestialPathMinX + static_cast<int>(lround(
+      (minute - sunrise) * (kCelestialPathMaxX - kCelestialPathMinX) /
+      (sunset - sunrise)));
 }
 
 inline int moonPositionMinute(double minute, int sunset, int nextSunrise) {
   const int duration = positiveMinuteModulo(nextSunrise - sunset);
-  if (duration == 0) return 0;
+  if (duration == 0) return kCelestialPathMinX;
   double elapsed = fmod(minute - sunset, 1440.0);
   if (elapsed < 0.0) elapsed += 1440.0;
-  if (elapsed >= duration) return 320;
-  return static_cast<int>(lround(elapsed * 320.0 / duration));
+  if (elapsed >= duration) return kCelestialPathMaxX;
+  return kCelestialPathMinX + static_cast<int>(lround(
+      elapsed * (kCelestialPathMaxX - kCelestialPathMinX) / duration));
 }
 
 }  // namespace worker_clock_saver

@@ -56,6 +56,44 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
  require(actual.blackouts==0,"solar saver must not blank the display");
  require(actual.bitmaps==30,"solar first frame updates through bounded strips");
  require(actual.pixels[0]==expectedTopColor,"solar phase selects the expected sky");
+ int sunMinX=320, sunMaxX=-1, sunMaxY=-1;
+ for(int y=0;y<240;++y) for(int x=0;x<320;++x)
+  if(actual.pixels[y*320+x]==0xFE62) {
+   sunMinX=std::min(sunMinX,x); sunMaxX=std::max(sunMaxX,x);
+   sunMaxY=std::max(sunMaxY,y);
+  }
+ if(sunMaxX>=0) {
+  const worker_clock_saver::SolarTimes solar=worker_clock_saver::solarTimes(
+      50.0755,14.4378,t.tm_year+1900,t.tm_mon+1,t.tm_mday,2.0);
+  const int localMinute=t.tm_hour*60+t.tm_min;
+  const int expectedSunX=worker_clock_saver::sunPositionMinute(localMinute,
+                                           solar.sunriseMinute,
+                                           solar.sunsetMinute);
+  require(sunMaxY<=67,"sun stays fully above the clock digits");
+  require((sunMinX+sunMaxX+1)/2==expectedSunX,
+          "sun rises at the left, crosses above the digits, and sets at the right");
+ }
+
+ if(expectedTopColor==0x1106) {
+  const worker_clock_saver::SolarTimes today=worker_clock_saver::solarTimes(
+      50.0755,14.4378,t.tm_year+1900,t.tm_mon+1,t.tm_mday,2.0);
+  const worker_clock_saver::SolarTimes tomorrow=worker_clock_saver::solarTimes(
+      50.0755,14.4378,t.tm_year+1900,t.tm_mon+1,t.tm_mday+1,2.0);
+  const int duration=worker_clock_saver::positiveMinuteModulo(
+      tomorrow.sunriseMinute-today.sunsetMinute);
+  double elapsed=fmod(t.tm_hour*60+t.tm_min-today.sunsetMinute,1440.0);
+  if(elapsed<0.0) elapsed+=1440.0;
+  const double progress=duration>0 ? elapsed/duration : 0.0;
+  const int moonX=worker_clock_saver::moonPositionMinute(
+      t.tm_hour*60+t.tm_min,today.sunsetMinute,tomorrow.sunriseMinute);
+  const int moonY=worker_clock_saver::celestialArcY(progress);
+  require(moonY+7<70,"moon stays fully above the clock digits");
+  require(actual.pixels[moonY*320+moonX-6]==0xFFFF,
+          "moon crescent is drawn at the upper night-path position");
+  require(actual.pixels[(moonY-3)*320+moonX+4]==0x1106,
+          "moon crescent is clipped with the current night-sky color");
+ }
+
  if (expectUniformSky) {
   require(actual.pixels[0]==actual.pixels[86*320] &&
           actual.pixels[0]==actual.pixels[196*320],
@@ -71,9 +109,7 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
           "dawn ends in a saturated orange horizon");
   require(std::find(actual.pixels.begin(),actual.pixels.end(),0xFE62)!=
           actual.pixels.end(),"twilight sun uses warm gold");
-  const int horizonSunX=t.tm_hour<12 ? 80 : 308;
-  require(actual.pixels[188*320+horizonSunX]==0xFE62,
-          "twilight sun is visible above the road and clear of foreground objects");
+  require(sunMaxX>=0,"twilight sun remains visible above the clock digits");
  }
  require(actual.pixels[197*320]==0x2146,
          "shorter cobblestone sidewalk begins lower in frame");

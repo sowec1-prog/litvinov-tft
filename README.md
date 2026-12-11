@@ -48,6 +48,10 @@ Pouze profil `sparta` po pěti minutách bez dotyku nahradí běžnou obrazovku 
 
 Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízení jasu a Wi‑Fi, návrat dotykem i přednost živého/předzápasového režimu zůstávají zachované; profil `slavia` a hokejový režim se nemění.
 
+### Sparta 1.3.34: slunce a měsíc nad číslicemi
+
+Ve spořiči se slunce i měsíc pohybují pouze v pásu nad číslicemi `HH:MM`. Slunce jde zleva doprava od východu k západu; měsíční dráha zůstává symbolická, nikoli astronomická. Ostatní obrazovky a varianta Slavia se nemění. Vykreslení prošlo host testy; fyzický displej je potřeba ověřit po instalaci binárky.
+
 ### Sparta 1.3.28: omezení blikání
 
 Spořič skládá výsledný obraz po pásech v RAM a na displej posílá pouze změněné oblasti bez předchozího mazání obrazovky. Vzhled a logika animace jsou zachované. Oba profily prošly sestavením; host test porovnal 7 412 snímků se starým rendererem bez rozdílu výsledných pixelů a bez mezilehlého zhasínání. Test a jeho omezení jsou v `tests/worker_clock_render/README.md`; fyzické vykreslování této verze dosud není ověřeno.

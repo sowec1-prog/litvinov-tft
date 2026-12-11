@@ -71,6 +71,8 @@ static_assert(kWorkerDisplayWidth == 20 && kWorkerDisplayHeight == 20,
 static_assert(kDigitTopY + 104 < kWorkerGroundY + kWorkerDisplayHeight,
               "Clock digits must fit above the worker floor");
 
+static_assert(kSolarDigitTopY == kDigitTopY + kSolarSceneYOffset,
+              "Keep the celestial clearance tied to the solar clock layout");
 using TaskPhase = TransferPhase;
 
 uint32_t gMinuteKey = 0;
@@ -754,33 +756,26 @@ void drawSkyAndCelestial(Adafruit_GFX& display, const SolarSceneData& scene) {
   }
   if (!scene.daytime && !scene.twilight) drawStars(display);
 
-  if (scene.daytime) {
+  if (scene.daytime || dawn || dusk) {
     const double dayLength = scene.sunset - scene.sunrise;
-    const double progress = dayLength > 0.0
+    double progress = dayLength > 0.0
         ? (scene.minute - scene.sunrise) / dayLength : 0.0;
-    const int sunX = sunPositionMinute(scene.minute, scene.sunrise, scene.sunset);
-    const int x = sunX < 12 ? 12 : sunX;
-    const int y = kSolarRoadTopY -
-        static_cast<int>(lround(sin(kSolarPi * progress) * 90.0));
+    if (progress < 0.0) progress = 0.0;
+    if (progress > 1.0) progress = 1.0;
+    const int x = sunPositionMinute(scene.minute, scene.sunrise, scene.sunset);
+    const int y = celestialArcY(progress);
     display.drawFastHLine(x - 10, y, 20, kSunColor);
     display.drawFastVLine(x, y - 10, 20, kSunColor);
     display.fillCircle(x, y, 7, kSunColor);
     display.fillCircle(x, y, 3, kSegmentColor);
-  } else if (dawn) {
-    // Keep the emerging sun clear of the crate; the road masks its lower half.
-    display.fillCircle(80, kSolarRoadTopY, 10, kSunColor);
-    display.fillCircle(80, kSolarRoadTopY, 4, kSegmentColor);
-  } else if (dusk) {
-    // Mirror the horizon sun as it sets on the right edge.
-    display.fillCircle(308, kSolarRoadTopY, 10, kSunColor);
-    display.fillCircle(308, kSolarRoadTopY, 4, kSegmentColor);
   } else if (scene.moonVisible) {
     const int duration = positiveMinuteModulo(scene.nextSunrise - scene.sunset);
     double elapsed = fmod(scene.minute - scene.sunset, 1440.0);
     if (elapsed < 0.0) elapsed += 1440.0;
-    const double progress = duration > 0 ? elapsed / duration : 0.0;
+    double progress = duration > 0 ? elapsed / duration : 0.0;
+    if (progress > 1.0) progress = 1.0;
     const int x = moonPositionMinute(scene.minute, scene.sunset, scene.nextSunrise);
-    const int y = 100 - static_cast<int>(lround(sin(kSolarPi * progress) * 50.0));
+    const int y = celestialArcY(progress);
     display.fillCircle(x, y, 7, kSegmentColor);
     display.fillCircle(x + 4, y - 3, 7, skyColor);
   }

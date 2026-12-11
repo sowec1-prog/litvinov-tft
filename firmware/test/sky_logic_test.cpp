@@ -7,10 +7,10 @@ int main() {
   assert(s.valid && s.sunriseMinute < s.sunsetMinute);
   assert(s.sunriseMinute > 240 && s.sunriseMinute < 360);
   assert(s.sunsetMinute > 1200 && s.sunsetMinute < 1320);
-  assert(sunPositionMinute(0, s.sunriseMinute, s.sunsetMinute) == 0);
-  assert(sunPositionMinute(s.sunriseMinute, s.sunriseMinute, s.sunsetMinute) == 0);
-  assert(sunPositionMinute(s.sunsetMinute, s.sunriseMinute, s.sunsetMinute) == 320);
-  assert(sunPositionMinute(1439, s.sunriseMinute, s.sunsetMinute) == 320);
+  assert(sunPositionMinute(0, s.sunriseMinute, s.sunsetMinute) == 12);
+  assert(sunPositionMinute(s.sunriseMinute, s.sunriseMinute, s.sunsetMinute) == 12);
+  assert(sunPositionMinute(s.sunsetMinute, s.sunriseMinute, s.sunsetMinute) == 308);
+  assert(sunPositionMinute(1439, s.sunriseMinute, s.sunsetMinute) == 308);
   SolarTimes polar = solarTimes(89.0, 0, 2026, 6, 21, 0);
   assert(!polar.valid);
 
@@ -27,12 +27,21 @@ int main() {
   int previousSun = -1;
   for (int minute = s.sunriseMinute; minute <= s.sunsetMinute; minute += 30) {
     const int x = sunPositionMinute(minute, s.sunriseMinute, s.sunsetMinute);
-    assert(x >= previousSun);
+    assert(x >= previousSun && x >= 12 && x <= 308);
     previousSun = x;
   }
-  assert(moonPositionMinute(s.sunsetMinute, s.sunsetMinute, (s.sunriseMinute + 1440) % 1440) == 0);
+  assert(moonPositionMinute(s.sunsetMinute, s.sunsetMinute, (s.sunriseMinute + 1440) % 1440) == 12);
   assert(moonPositionMinute((s.sunsetMinute + ((s.sunriseMinute + 1440 - s.sunsetMinute) % 1440) / 2) % 1440,
                             s.sunsetMinute, (s.sunriseMinute + 1440) % 1440) == 160);
   assert(moonPositionMinute((s.sunriseMinute + 1440) % 1440,
-                            s.sunsetMinute, (s.sunriseMinute + 1440) % 1440) == 320);
+                            s.sunsetMinute, (s.sunriseMinute + 1440) % 1440) == 308);
+
+  assert(celestialArcY(0.0) == 58);
+  assert(celestialArcY(0.5) == 18);
+  assert(celestialArcY(1.0) == 58);
+  for (int step = 0; step <= 100; ++step) {
+    const int y = celestialArcY(step / 100.0);
+    assert(y >= 18 && y <= 58);
+    assert(y + 10 < 70);
+  }
 }
