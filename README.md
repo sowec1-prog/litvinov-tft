@@ -52,6 +52,10 @@ Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízen
 
 Ve spořiči se slunce i měsíc pohybují pouze v pásu nad číslicemi `HH:MM`. Slunce jde zleva doprava od východu k západu; měsíční dráha zůstává symbolická, nikoli astronomická. Ostatní obrazovky a varianta Slavia se nemění. Vykreslení prošlo host testy; fyzický displej je potřeba ověřit po instalaci binárky.
 
+### Sparta 1.3.35: diagnostika HTTPS OTA
+
+Verze 1.3.35 zachovává spořič hodin z 1.3.34 beze změny. Při chybě vzdálené HTTPS OTA vypíše samostatný krok selhání: HTTP, délku odpovědi, zahájení zápisu, čtení streamu, zápis flash, počet bajtů, výpočet SHA-256 nebo finalizaci oddílu. Při nesouladu SHA-256 vypíše očekávaný i skutečný hash; při chybě flash před přerušením zaznamená kód a text chyby `Update`. Úspěšná instalace se stále potvrzuje až řádkem `sha256=verified` a restartem. Změna pouze zpřesňuje diagnostiku, neřeší předem neznámou příčinu.
+
 ### Sparta 1.3.28: omezení blikání
 
 Spořič skládá výsledný obraz po pásech v RAM a na displej posílá pouze změněné oblasti bez předchozího mazání obrazovky. Vzhled a logika animace jsou zachované. Oba profily prošly sestavením; host test porovnal 7 412 snímků se starým rendererem bez rozdílu výsledných pixelů a bez mezilehlého zhasínání. Test a jeho omezení jsou v `tests/worker_clock_render/README.md`; fyzické vykreslování této verze dosud není ověřeno.

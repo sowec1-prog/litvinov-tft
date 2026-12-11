@@ -65,6 +65,19 @@ class NetworkWorkerArchitectureTests(unittest.TestCase):
         self.assertIn("[OTA] check=current", ota)
         self.assertIn("[OTA] sha256=verified", ota)
 
+    def test_remote_ota_failures_report_distinct_stages(self):
+        ota = function_body("void checkRemoteFirmwareUpdate(")
+        for stage in (
+            "firmware-http", "content-length", "begin", "stream-read",
+            "flash-write", "byte-count", "sha256", "finalize"
+        ):
+            self.assertIn(f"stage={stage}", ota)
+        self.assertIn("expected=%s actual=%s", ota)
+        finalize = ota.index("if (!Update.end(true))")
+        error_capture = ota.index("Update.errorString()", finalize)
+        abort = ota.index("Update.abort()", finalize)
+        self.assertLess(error_capture, abort)
+
     def test_serial_diagnostics_never_print_credentials(self):
         for line in SOURCE.splitlines():
             if "Serial." in line:

@@ -918,39 +918,112 @@ void checkRemoteFirmwareUpdate(bool setupPortalActive) {
   }
   const int firmwareCode = firmwareHttp.GET();
   const int contentLength = firmwareHttp.getSize();
-  if (firmwareCode != HTTP_CODE_OK || contentLength <= 0 || !Update.begin(contentLength, U_FLASH)) {
-    Serial.printf("[OTA] update=failed stage=download http=%d bytes=%d\n",
-                  firmwareCode, contentLength);
+  if (firmwareCode != HTTP_CODE_OK) {
+    Serial.printf("[OTA] update=failed stage=firmware-http http=%d\n", firmwareCode);
+    firmwareHttp.end();
+    return;
+  }
+  if (contentLength <= 0) {
+    Serial.printf("[OTA] update=failed stage=content-length bytes=%d\n", contentLength);
+    firmwareHttp.end();
+    return;
+  }
+  if (!Update.begin(contentLength, U_FLASH)) {
+    const uint8_t updateError = Update.getError();
+    const char* updateMessage = Update.errorString();
+    Serial.printf("[OTA] update=failed stage=begin bytes=%d error=%u:%s\n",
+                  contentLength, updateError, updateMessage);
     firmwareHttp.end();
     return;
   }
 
   mbedtls_sha256_context sha;
   mbedtls_sha256_init(&sha);
-  mbedtls_sha256_starts_ret(&sha, 0);
+  const int shaStartCode = mbedtls_sha256_starts_ret(&sha, 0);
+  if (shaStartCode != 0) {
+    mbedtls_sha256_free(&sha);
+    firmwareHttp.end();
+    Update.abort();
+    Serial.printf("[OTA] update=failed stage=sha256-start code=%d\n", shaStartCode);
+    return;
+  }
   WiFiClient *stream = firmwareHttp.getStreamPtr();
   uint8_t buffer[1024];
   int remaining = contentLength;
-  bool writeFailed = false;
+  size_t bytesReceived = 0;
+  size_t bytesWritten = 0;
+  bool streamReadFailed = false;
+  bool flashWriteFailed = false;
+  int shaUpdateCode = 0;
   while (remaining > 0) {
-    const size_t received = stream->readBytes(buffer, min<int>(sizeof(buffer), remaining));
-    if (received == 0) { writeFailed = true; break; }
-    mbedtls_sha256_update_ret(&sha, buffer, received);
-    if (Update.write(buffer, received) != received) { writeFailed = true; break; }
+    const size_t requested = min<int>(sizeof(buffer), remaining);
+    const size_t received = stream->readBytes(buffer, requested);
+    if (received == 0) { streamReadFailed = true; break; }
+    bytesReceived += received;
+    shaUpdateCode = mbedtls_sha256_update_ret(&sha, buffer, received);
+    if (shaUpdateCode != 0) break;
+    const size_t written = Update.write(buffer, received);
+    bytesWritten += written;
+    if (written != received) { flashWriteFailed = true; break; }
     remaining -= received;
   }
-  uint8_t digest[32];
-  mbedtls_sha256_finish_ret(&sha, digest);
+  uint8_t digest[32] = {};
+  int shaFinishCode = 0;
+  if (!streamReadFailed && !flashWriteFailed && shaUpdateCode == 0 && remaining == 0)
+    shaFinishCode = mbedtls_sha256_finish_ret(&sha, digest);
   mbedtls_sha256_free(&sha);
   firmwareHttp.end();
-  char actualSha256[65];
-  for (uint8_t i = 0; i < sizeof(digest); ++i) snprintf(actualSha256 + i * 2, 3, "%02x", digest[i]);
-  if (writeFailed || remaining != 0 || expectedSha256 != actualSha256 || !Update.end(true)) {
+  if (streamReadFailed) {
+    Serial.printf("[OTA] update=failed stage=stream-read received=%u written=%u expected=%d remaining=%d\n",
+                  (unsigned)bytesReceived, (unsigned)bytesWritten, contentLength, remaining);
     Update.abort();
-    Serial.println("[OTA] update=rejected integrity=failed");
     return;
   }
-  Serial.printf("[OTA] sha256=verified installing=%s\n", version.c_str());
+  if (shaUpdateCode != 0) {
+    Serial.printf("[OTA] update=failed stage=sha256-update code=%d received=%u\n",
+                  shaUpdateCode, (unsigned)bytesReceived);
+    Update.abort();
+    return;
+  }
+  if (flashWriteFailed) {
+    const uint8_t updateError = Update.getError();
+    const char* updateMessage = Update.errorString();
+    Serial.printf("[OTA] update=failed stage=flash-write received=%u written=%u expected=%d error=%u:%s\n",
+                  (unsigned)bytesReceived, (unsigned)bytesWritten, contentLength,
+                  updateError, updateMessage);
+    Update.abort();
+    return;
+  }
+  if (remaining != 0) {
+    Serial.printf("[OTA] update=failed stage=byte-count received=%u written=%u expected=%d remaining=%d\n",
+                  (unsigned)bytesReceived, (unsigned)bytesWritten, contentLength, remaining);
+    Update.abort();
+    return;
+  }
+  if (shaFinishCode != 0) {
+    Serial.printf("[OTA] update=failed stage=sha256-finish code=%d bytes=%u\n",
+                  shaFinishCode, (unsigned)bytesReceived);
+    Update.abort();
+    return;
+  }
+  char actualSha256[65];
+  for (uint8_t i = 0; i < sizeof(digest); ++i) snprintf(actualSha256 + i * 2, 3, "%02x", digest[i]);
+  if (expectedSha256 != actualSha256) {
+    Serial.printf("[OTA] update=failed stage=sha256 bytes=%u expected=%s actual=%s\n",
+                  (unsigned)bytesReceived, expectedSha256.c_str(), actualSha256);
+    Update.abort();
+    return;
+  }
+  if (!Update.end(true)) {
+    const uint8_t updateError = Update.getError();
+    const char* updateMessage = Update.errorString();
+    Serial.printf("[OTA] update=failed stage=finalize bytes=%u error=%u:%s\n",
+                  (unsigned)bytesReceived, updateError, updateMessage);
+    Update.abort();
+    return;
+  }
+  Serial.printf("[OTA] sha256=verified installing=%s bytes=%u\n",
+                version.c_str(), (unsigned)bytesReceived);
   Serial.printf("Installing remote firmware %s for %s\n", version.c_str(), TFT_REMOTE_UPDATE_CHANNEL);
   delay(250);
   ESP.restart();
