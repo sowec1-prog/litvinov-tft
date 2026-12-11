@@ -52,6 +52,8 @@ Změna se týká pouze vykreslení tohoto spořiče. Dosavadní timeout, řízen
 
 Ve spořiči se slunce i měsíc pohybují pouze v pásu nad číslicemi `HH:MM`. Slunce jde zleva doprava od východu k západu; měsíční dráha zůstává symbolická, nikoli astronomická. Ostatní obrazovky a varianta Slavia se nemění. Vykreslení prošlo host testy; fyzický displej je potřeba ověřit po instalaci binárky.
 
+Pro zjištění příčiny chyby HTTPS OTA je dostupný i diagnostický bootstrap `sparta-diagnostic-bootstrap` ve verzi `1.3.34`. Používá stejné hodiny a diagnostický kód jako `1.3.35`, ale z USB se nejprve nahraje jako verze `1.3.34`; běžící manifest zůstává na `1.3.35`, takže zařízení po startu zkusí OTA právě na tuto verzi a vypíše konkrétní fázi případného selhání. Bootstrap je diagnostický krok, nikoli potvrzená oprava příčiny. Sestavení: `uvx --from platformio platformio run -e sparta-diagnostic-bootstrap`.
+
 ### Sparta 1.3.35: diagnostika HTTPS OTA
 
 Verze 1.3.35 zachovává spořič hodin z 1.3.34 beze změny. Při chybě vzdálené HTTPS OTA vypíše samostatný krok selhání: HTTP, délku odpovědi, zahájení zápisu, čtení streamu, zápis flash, počet bajtů, výpočet SHA-256 nebo finalizaci oddílu. Při nesouladu SHA-256 vypíše očekávaný i skutečný hash; při chybě flash před přerušením zaznamená kód a text chyby `Update`. Úspěšná instalace se stále potvrzuje až řádkem `sha256=verified` a restartem. Změna pouze zpřesňuje diagnostiku, neřeší předem neznámou příčinu.

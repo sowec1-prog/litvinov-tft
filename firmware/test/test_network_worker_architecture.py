@@ -78,6 +78,25 @@ class NetworkWorkerArchitectureTests(unittest.TestCase):
         abort = ota.index("Update.abort()", finalize)
         self.assertLess(error_capture, abort)
 
+    def test_sparta_diagnostic_bootstrap_profile_is_1_3_34(self):
+        config = (ROOT / "firmware" / "platformio.ini").read_text(encoding="utf-8")
+        lines = config.splitlines()
+        marker = "[env:sparta-diagnostic-bootstrap]"
+        self.assertIn(marker, lines, "missing diagnostic bootstrap build profile")
+        section_index = lines.index(marker)
+        profile_lines = []
+        for line in lines[section_index + 1:]:
+            if line.startswith("["):
+                break
+            profile_lines.append(line)
+        profile = "\n".join(profile_lines)
+        self.assertIn("extends = env:esp32-s3-devkitc-1-n16r8", profile)
+        self.assertIn("TFT_REMOTE_UPDATE_CHANNEL", profile)
+        self.assertIn("sparta", profile)
+        self.assertIn("TFT_FIRMWARE_VERSION", profile)
+        self.assertIn("1.3.34", profile)
+        self.assertIn("TFT_WORKER_CLOCK_SCREENSAVER=1", profile)
+
     def test_serial_diagnostics_never_print_credentials(self):
         for line in SOURCE.splitlines():
             if "Serial." in line:
