@@ -44,4 +44,16 @@ int main() {
     assert(y >= 18 && y <= 58);
     assert(y + 10 < 70);
   }
+
+  assert(smoothStep01(0.0) == 0.0);
+  assert(smoothStep01(1.0) == 1.0);
+  assert(fabs(smoothStep01(0.5) - 0.5) < 1e-12);
+  assert(twilightWeight(300.0, 360, 60.0) == 0.0);
+  assert(fabs(twilightWeight(330.0, 360, 60.0) - 0.5) < 1e-12);
+  assert(twilightWeight(360.0, 360, 60.0) == 1.0);
+  assert(fabs(twilightWeight(390.0, 360, 60.0) - 0.5) < 1e-12);
+  assert(twilightWeight(420.0, 360, 60.0) == 0.0);
+  assert(blendRgb565(0x0000, 0xFFFF, 0.0) == 0x0000);
+  assert(blendRgb565(0x0000, 0xFFFF, 1.0) == 0xFFFF);
+  assert(blendRgb565(0x0000, 0xFFFF, 0.5) == 0x8410);
 }

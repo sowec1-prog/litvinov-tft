@@ -34,9 +34,37 @@ static_assert(startSegmentTransfer(false) == TransferPhase::kToSegment,
               "removed segments are collected at their display position");
 static_assert(afterCratePickup() == TransferPhase::kToSegment,
               "picked-up segments travel to the display");
-static_assert(afterSegmentWork(true) == TransferPhase::kIdle,
+static_assert(afterSegmentWork(true, false) == TransferPhase::kIdle,
               "installed segments finish the task");
-static_assert(afterSegmentWork(false) == TransferPhase::kReturnToCrate,
-              "removed segments return to the crate");
+static_assert(afterSegmentWork(false, false) == TransferPhase::kReturnToCrate,
+              "unpaired removed segments return to the crate");
+static_assert(afterSegmentWork(false, true) == TransferPhase::kToSegment,
+              "compatible removed segments travel straight to the next position");
 static_assert(afterCrateDropoff() == TransferPhase::kIdle,
               "returned segments finish the task");
+
+constexpr SegmentTransferPlan compatibleTransfer = buildSegmentTransferPlan(
+    ClockMasks{0x01, 0x00, 0x00, 0x00},
+    ClockMasks{0x08, 0x00, 0x00, 0x00});
+static_assert(compatibleTransfer.count == 2 &&
+              compatibleTransfer.directPairCount == 1,
+              "same-orientation removed and added segments are paired");
+static_assert(compatibleTransfer.slots[0] == 0 &&
+              compatibleTransfer.slots[1] == 3 &&
+              compatibleTransfer.directAfter[0],
+              "a direct transfer places its compatible destination next");
+
+constexpr SegmentTransferPlan incompatibleTransfer = buildSegmentTransferPlan(
+    ClockMasks{0x02, 0x00, 0x00, 0x00},
+    ClockMasks{0x01, 0x00, 0x00, 0x00});
+static_assert(incompatibleTransfer.count == 2 &&
+              incompatibleTransfer.directPairCount == 0 &&
+              !incompatibleTransfer.directAfter[0],
+              "horizontal and vertical segments must use the crate");
+
+constexpr SegmentTransferPlan rolloverTransfer = buildSegmentTransferPlan(
+    masksForTime(19, 59), masksForTime(20, 0));
+static_assert(rolloverTransfer.directPairCount == 4,
+              "19:59 to 20:00 uses four direct compatible transfers");
+static_assert(directTransferTargetsKeepOrientation(rolloverTransfer),
+              "every planned direct transfer preserves segment orientation");

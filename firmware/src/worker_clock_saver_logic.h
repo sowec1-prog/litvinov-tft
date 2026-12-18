@@ -38,6 +38,13 @@ constexpr TransferPhase afterSegmentWork(bool segmentTurnsOn) {
   return segmentTurnsOn ? TransferPhase::kIdle : TransferPhase::kReturnToCrate;
 }
 
+constexpr TransferPhase afterSegmentWork(bool segmentTurnsOn,
+                                         bool directTransfer) {
+  return segmentTurnsOn ? TransferPhase::kIdle
+      : (directTransfer ? TransferPhase::kToSegment
+                        : TransferPhase::kReturnToCrate);
+}
+
 constexpr TransferPhase afterCrateDropoff() {
   return TransferPhase::kIdle;
 }
@@ -90,6 +97,85 @@ constexpr uint8_t transitionAdditionCount(ClockMasks before, ClockMasks after) {
       countSegments(after.digit1 & static_cast<uint8_t>(~before.digit1)) +
       countSegments(after.digit2 & static_cast<uint8_t>(~before.digit2)) +
       countSegments(after.digit3 & static_cast<uint8_t>(~before.digit3)));
+}
+
+constexpr uint8_t kMaxClockSegments = 4 * 7;
+struct SegmentTransferPlan {
+  uint8_t slots[kMaxClockSegments];
+  bool directAfter[kMaxClockSegments];
+  uint8_t count;
+  uint8_t directPairCount;
+};
+
+constexpr bool isHorizontalSegment(uint8_t segment) {
+  return segment == 0 || segment == 3 || segment == 6;
+}
+
+constexpr bool directTransferCompatible(uint8_t sourceSlot,
+                                        uint8_t targetSlot) {
+  return isHorizontalSegment(sourceSlot % 7) ==
+         isHorizontalSegment(targetSlot % 7);
+}
+
+constexpr SegmentTransferPlan buildSegmentTransferPlan(ClockMasks before,
+                                                        ClockMasks after) {
+  SegmentTransferPlan plan = {};
+  uint8_t removals[kMaxClockSegments] = {};
+  uint8_t additions[kMaxClockSegments] = {};
+  bool removalPaired[kMaxClockSegments] = {};
+  bool additionPaired[kMaxClockSegments] = {};
+  uint8_t removalCount = 0;
+  uint8_t additionCount = 0;
+  for (uint8_t digit = 0; digit < 4; ++digit) {
+    const uint8_t beforeMask = digit == 0 ? before.digit0 :
+        digit == 1 ? before.digit1 : digit == 2 ? before.digit2 : before.digit3;
+    const uint8_t afterMask = digit == 0 ? after.digit0 :
+        digit == 1 ? after.digit1 : digit == 2 ? after.digit2 : after.digit3;
+    for (uint8_t segment = 0; segment < 7; ++segment) {
+      const uint8_t slot = digit * 7 + segment;
+      if (segmentNeedsRemoval(beforeMask, afterMask, segment))
+        removals[removalCount++] = slot;
+      if (segmentNeedsAddition(beforeMask, afterMask, segment))
+        additions[additionCount++] = slot;
+    }
+  }
+
+  for (uint8_t removal = 0; removal < removalCount; ++removal) {
+    for (uint8_t addition = 0; addition < additionCount; ++addition) {
+      if (additionPaired[addition] ||
+          !directTransferCompatible(removals[removal], additions[addition]))
+        continue;
+      removalPaired[removal] = true;
+      additionPaired[addition] = true;
+      plan.slots[plan.count] = removals[removal];
+      plan.directAfter[plan.count] = true;
+      ++plan.count;
+      plan.slots[plan.count++] = additions[addition];
+      ++plan.directPairCount;
+      break;
+    }
+  }
+
+  for (uint8_t removal = 0; removal < removalCount; ++removal) {
+    if (!removalPaired[removal])
+      plan.slots[plan.count++] = removals[removal];
+  }
+  for (uint8_t addition = 0; addition < additionCount; ++addition) {
+    if (!additionPaired[addition])
+      plan.slots[plan.count++] = additions[addition];
+  }
+  return plan;
+}
+
+constexpr bool directTransferTargetsKeepOrientation(
+    const SegmentTransferPlan& plan) {
+  for (uint8_t index = 0; index < plan.count; ++index) {
+    if (plan.directAfter[index] &&
+        (index + 1 >= plan.count ||
+         !directTransferCompatible(plan.slots[index], plan.slots[index + 1])))
+      return false;
+  }
+  return true;
 }
 
 }  // namespace worker_clock_saver

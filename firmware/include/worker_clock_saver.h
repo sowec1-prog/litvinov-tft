@@ -13,6 +13,7 @@ void reset();
 void setBreaksEnabledForTest(bool enabled);
 void setSegmentAwareLaddersForTest(bool enabled);
 void setTaskAwareMotionForTest(bool enabled);
+void setDirectTransfersEnabledForTest(bool enabled);
 #endif
 void setSolarLocation(double latitude, double longitude);
 void setLocalUtcOffsetSeconds(int32_t offsetSeconds);

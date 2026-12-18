@@ -1,6 +1,7 @@
 #pragma once
 
 #include <math.h>
+#include <stdint.h>
 
 namespace worker_clock_saver {
 
@@ -19,6 +20,39 @@ struct SolarTimes {
   int sunriseMinute;
   int sunsetMinute;
 };
+
+inline double smoothStep01(double value) {
+  if (!isfinite(value)) return 0.0;
+  if (value < 0.0) value = 0.0;
+  if (value > 1.0) value = 1.0;
+  return value * value * (3.0 - 2.0 * value);
+}
+
+// Fade the twilight palette in and out with zero slope at both window edges.
+inline double twilightWeight(double minute, int eventMinute,
+                             double windowMinutes) {
+  if (!isfinite(minute) || !isfinite(windowMinutes) || windowMinutes <= 0.0)
+    return 0.0;
+  const double distance = fabs(minute - eventMinute);
+  if (distance >= windowMinutes) return 0.0;
+  return smoothStep01(1.0 - distance / windowMinutes);
+}
+
+inline uint16_t blendRgb565(uint16_t from, uint16_t to, double weight) {
+  if (!isfinite(weight)) weight = 0.0;
+  if (weight < 0.0) weight = 0.0;
+  if (weight > 1.0) weight = 1.0;
+  const int fromRed = (from >> 11) & 0x1F;
+  const int fromGreen = (from >> 5) & 0x3F;
+  const int fromBlue = from & 0x1F;
+  const int toRed = (to >> 11) & 0x1F;
+  const int toGreen = (to >> 5) & 0x3F;
+  const int toBlue = to & 0x1F;
+  const uint16_t red = static_cast<uint16_t>(lround(fromRed + (toRed - fromRed) * weight));
+  const uint16_t green = static_cast<uint16_t>(lround(fromGreen + (toGreen - fromGreen) * weight));
+  const uint16_t blue = static_cast<uint16_t>(lround(fromBlue + (toBlue - fromBlue) * weight));
+  return static_cast<uint16_t>((red << 11) | (green << 5) | blue);
+}
 
 inline int positiveMinuteModulo(int value) {
   int result = value % 1440;

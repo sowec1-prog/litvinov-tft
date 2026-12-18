@@ -21,17 +21,17 @@ constexpr int16_t kSolarRoadTopY = 197;
 constexpr int16_t kSolarRoadHeight = 43;
 constexpr float kWorkerGroundY = 164.0f;
 constexpr float kWorkerMinX = 48.0f;
-constexpr float kWorkerMaxX = 297.0f;
+constexpr float kWorkerMaxX = 252.0f;
 constexpr float kWorkerPatrolSpeedPxPerSecond = 32.0f;
 constexpr float kWorkerTaskSpeedPxPerSecond = 120.0f;
 constexpr uint16_t kWorkerPatrolFrameMs = 280;
 constexpr uint16_t kWorkerRunFrameMs = 90;
 constexpr uint8_t kHammerCyclesPerSegment = 1;
-constexpr int16_t kCrateX = 4;
+constexpr int16_t kCrateX = 274;
 constexpr int16_t kCrateTopY = 164;
 constexpr int16_t kCrateWidth = 42;
 constexpr int16_t kCrateHeight = 20;
-constexpr float kCrateWorkerX = 48.0f;
+constexpr float kCrateWorkerX = 252.0f;
 constexpr uint8_t kCrateInitialInventory = 20;
 constexpr uint8_t kCrateCapacity = 40;
 constexpr uint8_t kCrateColumns = 6;
@@ -93,16 +93,19 @@ bool gWorkerBreakScheduleSet = false;
 bool gWorkerBreaksEnabled = true;
 bool gSegmentAwareLadders = true;
 bool gTaskAwareMotion = true;
+bool gDirectTransfersEnabled = true;
 #else
 constexpr bool gWorkerBreaksEnabled = true;
 constexpr bool gSegmentAwareLadders = true;
 constexpr bool gTaskAwareMotion = true;
+constexpr bool gDirectTransfersEnabled = true;
 #endif
 uint32_t gWorkerBreakStartedAt = 0;
 uint32_t gWorkerBreakDueAt = 0;
 uint8_t gVisibleMasks[kDigitCount] = {0, 0, 0, 0};
 uint8_t gTargetMasks[kDigitCount] = {0, 0, 0, 0};
 uint8_t gChangeSlots[kBuildSlotCount] = {};
+bool gDirectTransferAfter[kBuildSlotCount] = {};
 uint8_t gChangeCount = 0;
 uint8_t gChangeIndex = 0;
 TaskPhase gTaskPhase = TaskPhase::kIdle;
@@ -186,6 +189,7 @@ void beginTransition(const uint8_t targetMasks[kDigitCount], uint32_t minuteKey,
     gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
   }
   gChangeCount = 0;
+  memset(gDirectTransferAfter, 0, sizeof(gDirectTransferAfter));
   gChangeIndex = 0;
   gWorkerWorking = false;
   gTaskPhase = TaskPhase::kIdle;
@@ -196,14 +200,26 @@ void beginTransition(const uint8_t targetMasks[kDigitCount], uint32_t minuteKey,
   for (uint8_t digit = 0; digit < kDigitCount; ++digit) {
     gTargetMasks[digit] = targetMasks[digit];
   }
-  for (uint8_t pass = 0; pass < 2; ++pass) {
-    for (uint8_t digit = 0; digit < kDigitCount; ++digit) {
-      for (uint8_t segment = 0; segment < kSegmentsPerDigit; ++segment) {
-        const bool changed = pass == 0
-            ? segmentNeedsRemoval(gVisibleMasks[digit], gTargetMasks[digit], segment)
-            : segmentNeedsAddition(gVisibleMasks[digit], gTargetMasks[digit], segment);
-        if (changed) {
-          gChangeSlots[gChangeCount++] = digit * kSegmentsPerDigit + segment;
+  if (gDirectTransfersEnabled) {
+    const SegmentTransferPlan plan = buildSegmentTransferPlan(
+        ClockMasks{gVisibleMasks[0], gVisibleMasks[1],
+                   gVisibleMasks[2], gVisibleMasks[3]},
+        ClockMasks{gTargetMasks[0], gTargetMasks[1],
+                   gTargetMasks[2], gTargetMasks[3]});
+    gChangeCount = plan.count;
+    for (uint8_t index = 0; index < gChangeCount; ++index) {
+      gChangeSlots[index] = plan.slots[index];
+      gDirectTransferAfter[index] = plan.directAfter[index];
+    }
+  } else {
+    for (uint8_t pass = 0; pass < 2; ++pass) {
+      for (uint8_t digit = 0; digit < kDigitCount; ++digit) {
+        for (uint8_t segment = 0; segment < kSegmentsPerDigit; ++segment) {
+          const bool changed = pass == 0
+              ? segmentNeedsRemoval(gVisibleMasks[digit], gTargetMasks[digit], segment)
+              : segmentNeedsAddition(gVisibleMasks[digit], gTargetMasks[digit], segment);
+          if (changed)
+            gChangeSlots[gChangeCount++] = digit * kSegmentsPerDigit + segment;
         }
       }
     }
@@ -250,7 +266,9 @@ void finishCurrentSegment() {
   const uint8_t segment = slot % kSegmentsPerDigit;
   const uint8_t bit = 1U << segment;
   const bool segmentTurnsOn = segmentTargetIsOn(gTargetMasks[digit], segment);
-  gTaskPhase = afterSegmentWork(segmentTurnsOn);
+  const bool directTransfer = !segmentTurnsOn &&
+      gDirectTransferAfter[gChangeIndex];
+  gTaskPhase = afterSegmentWork(segmentTurnsOn, directTransfer);
   if (segmentTurnsOn) {
     gVisibleMasks[digit] |= bit;
     gCarryingSegment = false;
@@ -260,6 +278,7 @@ void finishCurrentSegment() {
     gCarryingSegment = true;
     gCarriedSegment = segment;
     gWorkerWorking = false;
+    if (directTransfer) ++gChangeIndex;
   }
 }
 
@@ -288,7 +307,7 @@ void moveToCrate(float step, uint32_t nowMs, TaskPhase arrivalPhase) {
   gWorkerFacingLeft = gWorkerX > kCrateWorkerX;
   gWorkerX = moveToward(gWorkerX, kCrateWorkerX, step);
   if (gWorkerX == kCrateWorkerX) {
-    gWorkerFacingLeft = true;
+    gWorkerFacingLeft = kCrateX < kCrateWorkerX;
     gTaskPhase = arrivalPhase;
     gWorkerWorking = true;
     gWorkStartedAt = nowMs;
@@ -560,11 +579,12 @@ void updateTime(const struct tm& localTime, uint32_t nowMs) {
 }
 
 // Fixed storage instead of two 153,600-byte RGB565 framebuffers: 38,400
-// bytes of lossless palette history + one 5,120-byte RGB565 strip. No heap,
-// PSRAM dependency, allocation failure, or large task-stack allocation.
+// bytes of exact palette history, a 9,600-byte dynamic-sky bit mask, one
+// 5,120-byte RGB565 strip, and small per-row color tables. No heap or PSRAM.
 constexpr int16_t kCanvasWidth = 320;
 constexpr int16_t kCanvasHeight = 240;
 constexpr int16_t kStripHeight = 8;
+constexpr uint16_t kDynamicSkyFillMarker = 0x0001;
 constexpr uint16_t kPalette[] = {
     kBackground, kSegmentColor, kLadderColor, kCrateColor, kAccentColor,
     kSkyDayColor, kSkyTwilightColor, kSkyNightColor, kRoadMortar, kCobbleDark,
@@ -573,6 +593,7 @@ constexpr uint16_t kPalette[] = {
 static_assert(sizeof(kPalette) / sizeof(kPalette[0]) <= 16,
               "Four-bit previous-pixel palette has a maximum of 16 colors");
 uint8_t gPreviousPixels[kCanvasWidth * kCanvasHeight / 2] = {};
+uint8_t gPreviousDynamicSky[kCanvasWidth * kCanvasHeight / 8] = {};
 bool gFrameValid = false;
 Adafruit_ILI9341* gFrameDisplay = nullptr;
 bool gSolarLocationValid = false;
@@ -590,6 +611,9 @@ struct SolarSceneData {
   int nextSunrise;
 };
 SolarSceneData gSolarScene = {};
+bool gSkyGradientActive = false;
+uint16_t gCurrentSkyRowColors[kSolarRoadTopY] = {};
+uint16_t gPreviousSkyRowColors[kSolarRoadTopY] = {};
 bool gCachedSolarValid = false;
 int gCachedDateKey = -1;
 int32_t gCachedOffsetSeconds = 0;
@@ -599,37 +623,72 @@ SolarTimes gCachedToday = {false, 0, 0};
 SolarTimes gCachedTomorrow = {false, 0, 0};
 
 // Coordinates remain those of the full scene; drawing is clipped to the
-// current strip. All primitives/text still use the real Adafruit_GFX code.
+// current strip. The marker lets the canvas retain exact, dynamic row colors.
 class StripCanvas : public Adafruit_GFX {
  public:
   StripCanvas() : Adafruit_GFX(kCanvasWidth, kCanvasHeight) {}
   int16_t top = 0;
   uint16_t pixels[kCanvasWidth * kStripHeight] = {};
+  uint8_t dynamicPixels[kCanvasWidth * kStripHeight / 8] = {};
+
+  void clearDynamic() { memset(dynamicPixels, 0, sizeof(dynamicPixels)); }
+
+  bool dynamicAt(int16_t x, int16_t localY) const {
+    const uint16_t pos = localY * kCanvasWidth + x;
+    return (dynamicPixels[pos / 8] & (1U << (pos & 7U))) != 0;
+  }
+
+  void setDynamicAt(int16_t x, int16_t localY, bool dynamic) {
+    const uint16_t pos = localY * kCanvasWidth + x;
+    const uint8_t bit = static_cast<uint8_t>(1U << (pos & 7U));
+    if (dynamic) dynamicPixels[pos / 8] |= bit;
+    else dynamicPixels[pos / 8] &= static_cast<uint8_t>(~bit);
+  }
 
   void drawPixel(int16_t x, int16_t y, uint16_t color) override {
-    if (x >= 0 && x < kCanvasWidth && y >= top && y < top + kStripHeight)
-      pixels[(y - top) * kCanvasWidth + x] = color;
+    if (x >= 0 && x < kCanvasWidth && y >= top && y < top + kStripHeight) {
+      const int16_t localY = y - top;
+      pixels[localY * kCanvasWidth + x] = color;
+      setDynamicAt(x, localY, false);
+    }
   }
   void fillRect(int16_t x, int16_t y, int16_t w, int16_t h,
                 uint16_t color) override {
+    const bool dynamic = color == kDynamicSkyFillMarker;
     int16_t right = x + w;
     int16_t bottom = y + h;
     if (x < 0) x = 0;
     if (y < top) y = top;
     if (right > kCanvasWidth) right = kCanvasWidth;
     if (bottom > top + kStripHeight) bottom = top + kStripHeight;
-    for (int16_t row = y; row < bottom; ++row)
-      for (int16_t col = x; col < right; ++col)
-        pixels[(row - top) * kCanvasWidth + col] = color;
+    for (int16_t row = y; row < bottom; ++row) {
+      const int16_t localY = row - top;
+      const bool dynamicRow = dynamic && row < kSolarRoadTopY;
+      const uint16_t rowColor = dynamicRow ? gCurrentSkyRowColors[row] : color;
+      for (int16_t col = x; col < right; ++col) {
+        pixels[localY * kCanvasWidth + col] = rowColor;
+        setDynamicAt(col, localY, dynamicRow);
+      }
+    }
   }
 };
 StripCanvas gCanvas;
 
+bool previousDynamicAt(uint32_t pos) {
+  return (gPreviousDynamicSky[pos / 8] & (1U << (pos & 7U))) != 0;
+}
+
+void setPreviousDynamicAt(uint32_t pos, bool dynamic) {
+  const uint8_t bit = static_cast<uint8_t>(1U << (pos & 7U));
+  if (dynamic) gPreviousDynamicSky[pos / 8] |= bit;
+  else gPreviousDynamicSky[pos / 8] &= static_cast<uint8_t>(~bit);
+}
+
 uint8_t paletteIndex(uint16_t color) {
-  // Keep the palette in sync with the scene colors above. No quantization.
+  // Unknown colors are never equated with black; callers force their refresh.
   for (uint8_t i = 0; i < sizeof(kPalette) / sizeof(kPalette[0]); ++i)
     if (kPalette[i] == color) return i;
-  return 0;
+  return 0xFF;
 }
 
 int64_t civilSeconds(const struct tm& value) {
@@ -726,9 +785,41 @@ SolarSceneData calculateSolarScene(const struct tm* localTime, bool timeValid) {
 }
 
 uint16_t skyColorForScene(const SolarSceneData& scene) {
-  if (scene.twilight) return kSkyTwilightColor;
-  if (scene.daytime) return kSkyDayColor;
-  return kSkyNightColor;
+  return scene.daytime ? kSkyDayColor : kSkyNightColor;
+}
+
+uint16_t verticalTwilightColor(int16_t y) {
+  static const int16_t stopY[] = {0, 52, 102, 151, kSolarRoadTopY - 1};
+  static const uint16_t stopColor[] = {
+      kDawnUpperColor, kSkyTwilightColor, kAccentColor,
+      kDawnHorizonColor, kDawnHorizonColor};
+  for (uint8_t stop = 0; stop < 4; ++stop) {
+    if (y <= stopY[stop + 1]) {
+      const double progress = static_cast<double>(y - stopY[stop]) /
+          (stopY[stop + 1] - stopY[stop]);
+      return blendRgb565(stopColor[stop], stopColor[stop + 1],
+                         smoothStep01(progress));
+    }
+  }
+  return stopColor[4];
+}
+
+void prepareSkyRowColors(const SolarSceneData& scene) {
+  const uint16_t baseColor = scene.valid
+      ? skyColorForScene(scene) : kBackground;
+  double twilightWeight = 0.0;
+  if (scene.valid) {
+    const double dawnWeight = worker_clock_saver::twilightWeight(
+        scene.minute, scene.sunrise, 60.0);
+    const double duskWeight = worker_clock_saver::twilightWeight(
+        scene.minute, scene.sunset, 60.0);
+    twilightWeight = dawnWeight > duskWeight ? dawnWeight : duskWeight;
+  }
+  gSkyGradientActive = scene.valid && twilightWeight > 0.0;
+  for (int16_t y = 0; y < kSolarRoadTopY; ++y) {
+    gCurrentSkyRowColors[y] = blendRgb565(
+        baseColor, verticalTwilightColor(y), twilightWeight);
+  }
 }
 
 void drawStars(Adafruit_GFX& display) {
@@ -744,13 +835,8 @@ void drawSkyAndCelestial(Adafruit_GFX& display, const SolarSceneData& scene) {
   const uint16_t skyColor = skyColorForScene(scene);
   const bool dawn = scene.twilight && fabs(scene.minute - scene.sunrise) <= 60.0;
   const bool dusk = scene.twilight && fabs(scene.minute - scene.sunset) <= 60.0;
-  const bool twilightGradient = dawn || dusk;
-  if (twilightGradient) {
-    display.fillRect(0, 0, 320, 52, kDawnUpperColor);
-    display.fillRect(0, 52, 320, 50, kSkyTwilightColor);
-    display.fillRect(0, 102, 320, 49, kAccentColor);
-    display.fillRect(0, 151, 320, kSolarRoadTopY - 151,
-                     kDawnHorizonColor);
+  if (gSkyGradientActive) {
+    display.fillRect(0, 0, 320, kSolarRoadTopY, kDynamicSkyFillMarker);
   } else {
     display.fillRect(0, 0, 320, kSolarRoadTopY, skyColor);
   }
@@ -804,24 +890,41 @@ void presentFrame(Adafruit_ILI9341& display, const struct tm* localTime,
                   bool timeValid, uint32_t nowMs) {
   gSolarScene = calculateSolarScene(localTime, timeValid);
   gSolarLayoutActive = gSolarScene.valid;
+  prepareSkyRowColors(gSolarScene);
   const bool force = !gFrameValid || gFrameDisplay != &display;
   for (int16_t top = 0; top < kCanvasHeight; top += kStripHeight) {
     gCanvas.top = top;
+    gCanvas.clearDynamic();
     drawScene(gCanvas, localTime, timeValid, nowMs);
     int16_t left = kCanvasWidth;
     int16_t right = -1;
     for (int16_t y = 0; y < kStripHeight; ++y) {
+      const int16_t absoluteY = top + y;
       for (int16_t x = 0; x < kCanvasWidth; ++x) {
-        const uint32_t pos = (top + y) * kCanvasWidth + x;
+        const uint32_t pos = absoluteY * kCanvasWidth + x;
         const uint8_t shift = (pos & 1U) * 4;
         uint8_t& packed = gPreviousPixels[pos / 2];
-        const uint8_t color = paletteIndex(gCanvas.pixels[y * kCanvasWidth + x]);
-        if (force || ((packed >> shift) & 0x0F) != color) {
+        const bool currentDynamic = gCanvas.dynamicAt(x, y);
+        const bool oldDynamic = previousDynamicAt(pos);
+        const uint16_t pixelColor = gCanvas.pixels[y * kCanvasWidth + x];
+        const uint8_t color = currentDynamic ? 0 : paletteIndex(pixelColor);
+        const uint8_t storedColor = color == 0xFF ? 0 : color;
+        const uint8_t oldColor = (packed >> shift) & 0x0F;
+        bool changed = force || currentDynamic != oldDynamic;
+        if (!changed) {
+          changed = currentDynamic
+              ? gPreviousSkyRowColors[absoluteY] != pixelColor
+              : (color == 0xFF || oldColor != color);
+        }
+        if (changed) {
           if (x < left) left = x;
           if (x > right) right = x;
-          packed = (packed & ~(0x0FU << shift)) | (color << shift);
         }
+        packed = (packed & ~(0x0FU << shift)) | (storedColor << shift);
+        setPreviousDynamicAt(pos, currentDynamic);
       }
+      if (absoluteY < kSolarRoadTopY)
+        gPreviousSkyRowColors[absoluteY] = gCurrentSkyRowColors[absoluteY];
     }
     if (right < left) continue;
     const int16_t width = right - left + 1;
@@ -882,6 +985,10 @@ void setSegmentAwareLaddersForTest(bool enabled) {
 
 void setTaskAwareMotionForTest(bool enabled) {
   gTaskAwareMotion = enabled;
+}
+
+void setDirectTransfersEnabledForTest(bool enabled) {
+  gDirectTransfersEnabled = enabled;
 }
 #endif
 

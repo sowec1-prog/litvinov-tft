@@ -59,6 +59,26 @@ current_patrol = """void patrolWorker(uint32_t deltaMs) {
 if legacy_patrol not in reference_source:
     raise SystemExit('Pinned legacy patrol code not found; refusing stale comparison')
 reference_source = reference_source.replace(legacy_patrol, current_patrol, 1)
+# Match only the intentional crate-side layout changes; keep the pinned legacy
+# drawing and transport behavior as the comparison oracle.
+for old, new in (
+    ('constexpr float kWorkerMaxX = 297.0f;', 'constexpr float kWorkerMaxX = 252.0f;'),
+    ('constexpr int16_t kCrateX = 4;', 'constexpr int16_t kCrateX = 274;'),
+    ('constexpr float kCrateWorkerX = 48.0f;', 'constexpr float kCrateWorkerX = 252.0f;'),
+):
+    if old not in reference_source:
+        raise SystemExit(f'Pinned legacy scene value not found: {old}')
+    reference_source = reference_source.replace(old, new, 1)
+legacy_crate_arrival = """  if (gWorkerX == kCrateWorkerX) {
+    gWorkerFacingLeft = true;"""
+if legacy_crate_arrival not in reference_source:
+    raise SystemExit('Pinned legacy crate-arrival facing code not found')
+reference_source = reference_source.replace(
+    legacy_crate_arrival,
+    """  if (gWorkerX == kCrateWorkerX) {
+    gWorkerFacingLeft = kCrateX < kCrateWorkerX;""",
+    1,
+)
 legacy_cap = "  if (deltaMs > 100) deltaMs = 100;\n"
 if legacy_cap not in reference_source:
     raise SystemExit('Pinned legacy motion cap not found; refusing stale comparison')

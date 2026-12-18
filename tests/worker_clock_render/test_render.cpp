@@ -23,6 +23,22 @@ static void preview(const Adafruit_ILI9341& d,const char* name) {
  }
  fclose(f);
 }
+static int maxRgb565ChannelStep(uint16_t a,uint16_t b) {
+ return std::max({std::abs(static_cast<int>((a>>11)&31)-static_cast<int>((b>>11)&31)),
+                  std::abs(static_cast<int>((a>>5)&63)-static_cast<int>((b>>5)&63)),
+                  std::abs(static_cast<int>(a&31)-static_cast<int>(b&31))});
+}
+static void requireSmoothSkyColumn(const Adafruit_ILI9341& d,int x,int rows) {
+ unsigned unique=0; uint16_t previous=0;
+ for(int y=0;y<rows;++y) {
+  const uint16_t color=d.pixels[y*320+x];
+  if(y==0||color!=previous) ++unique;
+  if(y>0) require(maxRgb565ChannelStep(previous,color)<=1,
+                  "dawn/dusk sky changes smoothly between adjacent rows");
+  previous=color;
+ }
+ require(unique>=20,"dawn/dusk sky contains a smooth multi-color gradient");
+}
 static void reset(Adafruit_ILI9341& actual) {
  worker_clock_saver::reset(); reference_clock::reset();
  actual.target=nullptr;
@@ -44,9 +60,21 @@ static void frame(Adafruit_ILI9341& actual, Adafruit_ILI9341& expected,
  else { maxBitmaps=std::max(maxBitmaps,actual.bitmaps); maxWrites=std::max(maxWrites,actual.writes); totalWrites+=actual.writes; }
 }
 #if !defined(TEST_LEGACY_BASELINE)
+static uint16_t expectedTwilightTopColor(const tm& t) {
+ const worker_clock_saver::SolarTimes solar=worker_clock_saver::solarTimes(
+     50.0755,14.4378,t.tm_year+1900,t.tm_mon+1,t.tm_mday,2.0);
+ const double minute=t.tm_hour*60+t.tm_min+t.tm_sec/60.0;
+ const bool daytime=minute>=solar.sunriseMinute && minute<solar.sunsetMinute;
+ const double dawn=worker_clock_saver::twilightWeight(
+     minute,solar.sunriseMinute,60.0);
+ const double dusk=worker_clock_saver::twilightWeight(
+     minute,solar.sunsetMinute,60.0);
+ const double weight=dawn>dusk?dawn:dusk;
+ return worker_clock_saver::blendRgb565(daytime?0x3BF3:0x1106,0x18C9,weight);
+}
 static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
                        uint16_t expectedTopColor, uint32_t now,
-                       bool expectUniformSky=true) {
+                       bool expectUniformSky=true, int smoothColumnX=-1) {
  worker_clock_saver::reset(); reference_clock::reset();
  actual.target=nullptr; actual.fillScreen(0x1234); actual.counters();
  worker_clock_saver::setSolarLocation(50.0755,14.4378);
@@ -55,7 +83,10 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
  require(actual.clears==0,"solar saver must not clear the physical display");
  require(actual.blackouts==0,"solar saver must not blank the display");
  require(actual.bitmaps==30,"solar first frame updates through bounded strips");
- require(actual.pixels[0]==expectedTopColor,"solar phase selects the expected sky");
+ require(actual.pixels[0]==expectedTopColor || !expectUniformSky,
+         "uniform solar phase selects the expected sky");
+ require(actual.pixels[190*320+313]==0x5AEB,
+         "segment crate is placed at the right side of the scene");
  int sunMinX=320, sunMaxX=-1, sunMaxY=-1;
  for(int y=0;y<240;++y) for(int x=0;x<320;++x)
   if(actual.pixels[y*320+x]==0xFE62) {
@@ -99,14 +130,10 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
           actual.pixels[0]==actual.pixels[196*320],
           "uniform solar phases keep one color through the lowered horizon");
  } else {
-  require(actual.pixels[20*320+310]==0x18C9,
-          "dawn starts with dark indigo at the top edge");
-  require(actual.pixels[70*320+310]==0x98A9,
-          "dawn transitions through the selected magenta band");
-  require(actual.pixels[130*320+310]==0xC800,
-          "dawn transitions through the red-pink band");
-  require(actual.pixels[175*320+310]==0xFB82,
-          "dawn ends in a saturated orange horizon");
+  require(smoothColumnX>=0,"twilight test selects an unobscured sky column");
+  requireSmoothSkyColumn(actual,smoothColumnX,197);
+  require(actual.pixels[0]==expectedTwilightTopColor(t),
+          "twilight top color blends continuously with the current phase");
   require(std::find(actual.pixels.begin(),actual.pixels.end(),0xFE62)!=
           actual.pixels.end(),"twilight sun uses warm gold");
   require(sunMaxX>=0,"twilight sun remains visible above the clock digits");
@@ -126,10 +153,14 @@ static void solarFrame(Adafruit_ILI9341& actual, tm t, const char* name,
    0x3BF3,0x98A9,0x1106,0x2146,0x4AAB,0x5B0D,0x6B8F,0xFE62,0xCE79,
    0x18C9,0xFB82};
  bool hasMortar=false;
+ size_t pixelIndex=0;
  for(uint16_t color:actual.pixels) {
-  require(std::find(allowed,allowed+sizeof(allowed)/sizeof(allowed[0]),color)!=
-          allowed+sizeof(allowed)/sizeof(allowed[0]),"solar scene uses only registered palette colors");
+  if(pixelIndex/320>=197)
+   require(std::find(allowed,allowed+sizeof(allowed)/sizeof(allowed[0]),color)!=
+           allowed+sizeof(allowed)/sizeof(allowed[0]),
+           "ground scene uses only registered palette colors");
   hasMortar=hasMortar||color==0x2146;
+  ++pixelIndex;
  }
  require(hasMortar,"fine cobblestone mortar is present");
  preview(actual,name);
@@ -306,6 +337,7 @@ int main() {
  worker_clock_saver::setBreaksEnabledForTest(false);
  worker_clock_saver::setSegmentAwareLaddersForTest(false);
  worker_clock_saver::setTaskAwareMotionForTest(false);
+ worker_clock_saver::setDirectTransfersEnabledForTest(false);
 #endif
  tm t={}; t.tm_year=126; t.tm_yday=341; t.tm_hour=23; t.tm_min=59;
  reset(actual);
@@ -352,11 +384,11 @@ int main() {
  #endif
  tm sky={}; sky.tm_year=126; sky.tm_mon=5; sky.tm_mday=21; sky.tm_yday=171;
  sky.tm_isdst=1; sky.tm_hour=4; sky.tm_min=30;
- solarFrame(actual,sky,"preview-sky-dawn.ppm",0x18C9,50000,false);
+ solarFrame(actual,sky,"preview-sky-dawn.ppm",0x18C9,50000,false,0);
  sky.tm_hour=12; sky.tm_min=0;
  solarFrame(actual,sky,"preview-sky-noon.ppm",0x3BF3,50140);
  sky.tm_hour=21; sky.tm_min=30;
- solarFrame(actual,sky,"preview-sky-dusk.ppm",0x18C9,50280,false);
+ solarFrame(actual,sky,"preview-sky-dusk.ppm",0x18C9,50280,false,0);
  sky.tm_hour=0; sky.tm_mday=22; sky.tm_yday=172; sky.tm_min=30;
  solarFrame(actual,sky,"preview-sky-night.ppm",0x1106,50420);
  ladderPlacementTest(actual);
