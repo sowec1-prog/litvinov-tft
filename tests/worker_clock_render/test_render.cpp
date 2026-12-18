@@ -1,4 +1,5 @@
 #include "worker_clock_saver.h"
+#include "worker_clock_saver_logic.h"
 #include <cstdio>
 #include <cstdlib>
 #include <algorithm>
@@ -60,6 +61,30 @@ static void frame(Adafruit_ILI9341& actual, Adafruit_ILI9341& expected,
  else { maxBitmaps=std::max(maxBitmaps,actual.bitmaps); maxWrites=std::max(maxWrites,actual.writes); totalWrites+=actual.writes; }
 }
 #if !defined(TEST_LEGACY_BASELINE)
+static void segmentTransferPlannerTest() {
+ const worker_clock_saver::SegmentTransferPlan compatible=
+     worker_clock_saver::buildSegmentTransferPlan(
+         worker_clock_saver::ClockMasks{0x01,0x00,0x00,0x00},
+         worker_clock_saver::ClockMasks{0x08,0x00,0x00,0x00});
+ require(compatible.count==2 && compatible.directPairCount==1 &&
+         compatible.slots[0]==0 && compatible.slots[1]==3 &&
+         compatible.directAfter[0],
+         "same-orientation segments use a direct transfer");
+ const worker_clock_saver::SegmentTransferPlan incompatible=
+     worker_clock_saver::buildSegmentTransferPlan(
+         worker_clock_saver::ClockMasks{0x02,0x00,0x00,0x00},
+         worker_clock_saver::ClockMasks{0x01,0x00,0x00,0x00});
+ require(incompatible.count==2 && incompatible.directPairCount==0 &&
+         !incompatible.directAfter[0],
+         "different segment orientations return through the crate");
+ const worker_clock_saver::SegmentTransferPlan rollover=
+     worker_clock_saver::buildSegmentTransferPlan(
+         worker_clock_saver::masksForTime(19,59),
+         worker_clock_saver::masksForTime(20,0));
+ require(rollover.directPairCount==4 &&
+         worker_clock_saver::directTransferTargetsKeepOrientation(rollover),
+         "rollover plan keeps all direct transfers orientation-compatible");
+}
 static uint16_t expectedTwilightTopColor(const tm& t) {
  const worker_clock_saver::SolarTimes solar=worker_clock_saver::solarTimes(
      50.0755,14.4378,t.tm_year+1900,t.tm_mon+1,t.tm_mday,2.0);
@@ -379,6 +404,7 @@ int main() {
  for(unsigned i=0;i<sizeof(times)/sizeof(times[0]);++i) frame(actual,expected,&t,true,times[i],i==0);
  for(unsigned i=0;i<12;++i) { reset(actual); t.tm_hour=i; frame(actual,expected,&t,true,1000,true); }
 #if !defined(TEST_LEGACY_BASELINE)
+ segmentTransferPlannerTest();
  #if defined(_WIN32)
  _putenv_s("TZ","CET-1CEST,M3.5.0/2,M10.5.0/3"); _tzset();
  #endif

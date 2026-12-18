@@ -117,8 +117,8 @@ constexpr bool directTransferCompatible(uint8_t sourceSlot,
          isHorizontalSegment(targetSlot % 7);
 }
 
-constexpr SegmentTransferPlan buildSegmentTransferPlan(ClockMasks before,
-                                                        ClockMasks after) {
+inline SegmentTransferPlan buildSegmentTransferPlan(ClockMasks before,
+                                                   ClockMasks after) {
   SegmentTransferPlan plan = {};
   uint8_t removals[kMaxClockSegments] = {};
   uint8_t additions[kMaxClockSegments] = {};
@@ -167,7 +167,7 @@ constexpr SegmentTransferPlan buildSegmentTransferPlan(ClockMasks before,
   return plan;
 }
 
-constexpr bool directTransferTargetsKeepOrientation(
+inline bool directTransferTargetsKeepOrientation(
     const SegmentTransferPlan& plan) {
   for (uint8_t index = 0; index < plan.count; ++index) {
     if (plan.directAfter[index] &&
