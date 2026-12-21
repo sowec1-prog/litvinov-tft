@@ -17,6 +17,7 @@
 #include <time.h>
 #include <esp_sntp.h>
 #include <esp_system.h>
+#include <esp_heap_caps.h>
 #include <math.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_ILI9341.h>
@@ -24,6 +25,7 @@
 #include <XPT2046_Touchscreen.h>
 #include <U8g2_for_Adafruit_GFX.h>
 #include <ArduinoJson.h>
+#include "ota_stream_logic.h"
 #include "preview_icons.h"
 #include "hockey_team_logos.h"
 #include "football_team_logos.h"
@@ -74,6 +76,12 @@ static constexpr uint8_t INTERMISSION_BRIGHTNESS = 35;
 static constexpr uint32_t BOOT_BACKLIGHT_RAMP_MS = 1600;
 // HTTPS OTA stačí ověřit při startu a pak jednou za 24 hodin.
 static constexpr uint32_t REMOTE_UPDATE_CHECK_MS = 24UL * 60UL * 60UL * 1000UL;
+static constexpr uint32_t OTA_HTTP_TIMEOUT_MS = 60000UL;
+static constexpr uint32_t OTA_STREAM_NO_PROGRESS_MS = 60000UL;
+static constexpr uint32_t OTA_STREAM_TOTAL_DEADLINE_MS = 300000UL;
+static constexpr uint32_t OTA_STREAM_TIMEOUT_SECONDS = 60UL;
+static constexpr uint32_t OTA_STREAM_CHUNK_BYTES = 4096UL;
+static constexpr uint8_t OTA_DOWNLOAD_ATTEMPTS = 3;
 static constexpr uint32_t SKY_LOCATION_RETRY_MS = 15UL * 60UL * 1000UL;
 static constexpr uint32_t SKY_LOCATION_REFRESH_MS = 24UL * 60UL * 60UL * 1000UL;
 static constexpr char DEFAULT_TIMEZONE_POSIX[] = "CET-1CEST,M3.5.0/2,M10.5.0/3";
@@ -873,6 +881,7 @@ void checkRemoteFirmwareUpdate(bool setupPortalActive) {
   Serial.printf("[OTA] check=started channel=%s version=%s\n",
                 TFT_REMOTE_UPDATE_CHANNEL, TFT_FIRMWARE_VERSION);
   const String manifestUrl = String(TFT_API_BASE_URL) + "/api/v1/tft/firmware?channel=" + TFT_REMOTE_UPDATE_CHANNEL + "&current=" + TFT_FIRMWARE_VERSION;
+  const uint32_t manifestStartedAt = millis();
   WiFiClientSecure manifestClient;
   manifestClient.setCACert(kRemoteOtaRootCa);
   HTTPClient manifestHttp;
@@ -882,6 +891,9 @@ void checkRemoteFirmwareUpdate(bool setupPortalActive) {
     return;
   }
   const int manifestCode = manifestHttp.GET();
+  Serial.printf("[OTA] phase=manifest http=%d elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                manifestCode, (unsigned long)(millis() - manifestStartedAt),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
   if (manifestCode != HTTP_CODE_OK) {
     Serial.printf("[OTA] check=failed stage=manifest http=%d\n", manifestCode);
     manifestHttp.end();
@@ -908,122 +920,251 @@ void checkRemoteFirmwareUpdate(bool setupPortalActive) {
     return;
   }
 
-  WiFiClientSecure firmwareClient;
-  firmwareClient.setCACert(kRemoteOtaRootCa);
-  HTTPClient firmwareHttp;
-  firmwareHttp.setTimeout(20000);
-  if (!firmwareHttp.begin(firmwareClient, binaryUrl)) {
-    Serial.println("[OTA] update=failed stage=firmware-connect");
-    return;
-  }
-  const int firmwareCode = firmwareHttp.GET();
-  const int contentLength = firmwareHttp.getSize();
-  if (firmwareCode != HTTP_CODE_OK) {
-    Serial.printf("[OTA] update=failed stage=firmware-http http=%d\n", firmwareCode);
-    firmwareHttp.end();
-    return;
-  }
-  if (contentLength <= 0) {
-    Serial.printf("[OTA] update=failed stage=content-length bytes=%d\n", contentLength);
-    firmwareHttp.end();
-    return;
-  }
-  if (!Update.begin(contentLength, U_FLASH)) {
-    const uint8_t updateError = Update.getError();
-    const char* updateMessage = Update.errorString();
-    Serial.printf("[OTA] update=failed stage=begin bytes=%d error=%u:%s\n",
-                  contentLength, updateError, updateMessage);
-    firmwareHttp.end();
+  uint8_t* image = nullptr;
+  size_t imageSize = 0;
+  char actualSha256[65] = {};
+  const uint32_t downloadStartedAt = millis();
+  const bool sleepDisabled = WiFi.setSleep(false);
+  Serial.printf("[OTA] wifi-sleep=off result=%u free_heap=%u free_psram=%u\n",
+                (unsigned)sleepDisabled, (unsigned)ESP.getFreeHeap(),
+                (unsigned)ESP.getFreePsram());
+  if (!sleepDisabled) {
+    const bool sleepRestored = WiFi.setSleep(true);
+    Serial.printf("[OTA] update=failed stage=wifi-sleep reason=disable-failed restore=%u\n",
+                  (unsigned)sleepRestored);
     return;
   }
 
-  mbedtls_sha256_context sha;
-  mbedtls_sha256_init(&sha);
-  const int shaStartCode = mbedtls_sha256_starts_ret(&sha, 0);
-  if (shaStartCode != 0) {
-    mbedtls_sha256_free(&sha);
-    firmwareHttp.end();
-    Update.abort();
-    Serial.printf("[OTA] update=failed stage=sha256-start code=%d\n", shaStartCode);
+  const bool downloaded = remote_ota::runWithRetries(
+      OTA_DOWNLOAD_ATTEMPTS,
+      [&](uint8_t attempt) -> bool {
+        const uint32_t requestStartedAt = millis();
+        WiFiClientSecure firmwareClient;
+        firmwareClient.setCACert(kRemoteOtaRootCa);
+        HTTPClient firmwareHttp;
+        firmwareHttp.setTimeout(OTA_HTTP_TIMEOUT_MS);
+        if (!firmwareHttp.begin(firmwareClient, binaryUrl)) {
+          Serial.printf("[OTA] download=failed attempt=%u reason=begin-failed elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                        (unsigned)attempt, (unsigned long)(millis() - requestStartedAt),
+                        (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+          return false;
+        }
+
+        const int firmwareCode = firmwareHttp.GET();
+        const int contentLength = firmwareHttp.getSize();
+        Serial.printf("[OTA] phase=firmware-response attempt=%u http=%d content_length=%d elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                      (unsigned)attempt, firmwareCode, contentLength,
+                      (unsigned long)(millis() - requestStartedAt),
+                      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+        if (firmwareCode != HTTP_CODE_OK) {
+          Serial.printf("[OTA] download=failed attempt=%u reason=http-status http=%d content_length=%d\n",
+                        (unsigned)attempt, firmwareCode, contentLength);
+          firmwareHttp.end();
+          return false;
+        }
+        if (contentLength <= 0) {
+          Serial.printf("[OTA] download=failed attempt=%u reason=invalid-content-length http=%d content_length=%d\n",
+                        (unsigned)attempt, firmwareCode, contentLength);
+          firmwareHttp.end();
+          return false;
+        }
+
+        if (image == nullptr || imageSize != static_cast<size_t>(contentLength)) {
+          if (image != nullptr) heap_caps_free(image);
+          image = nullptr;
+          imageSize = 0;
+          const size_t freePsram = ESP.getFreePsram();
+          const size_t largestPsram = heap_caps_get_largest_free_block(
+              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+          const uint32_t allocationStartedAt = millis();
+          image = static_cast<uint8_t*>(heap_caps_malloc(
+              static_cast<size_t>(contentLength),
+              MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT));
+          if (image == nullptr) {
+            Serial.printf("[OTA] download=failed attempt=%u reason=psram-allocation bytes=%d free_heap=%u free_psram=%u largest_psram=%u elapsed_ms=%lu\n",
+                          (unsigned)attempt, contentLength,
+                          (unsigned)ESP.getFreeHeap(), (unsigned)freePsram,
+                          (unsigned)largestPsram,
+                          (unsigned long)(millis() - allocationStartedAt));
+            firmwareHttp.end();
+            return false;
+          }
+          imageSize = static_cast<size_t>(contentLength);
+          Serial.printf("[OTA] phase=psram-buffer bytes=%u free_heap=%u free_psram_before=%u largest_psram_before=%u elapsed_ms=%lu\n",
+                        (unsigned)imageSize, (unsigned)ESP.getFreeHeap(),
+                        (unsigned)freePsram, (unsigned)largestPsram,
+                        (unsigned long)(millis() - allocationStartedAt));
+        }
+
+        WiFiClient* stream = firmwareHttp.getStreamPtr();
+        if (stream == nullptr) {
+          Serial.printf("[OTA] download=failed attempt=%u reason=null-stream http=%d content_length=%d\n",
+                        (unsigned)attempt, firmwareCode, contentLength);
+          firmwareHttp.end();
+          return false;
+        }
+        // WiFiClient::setTimeout takes seconds; HTTPClient::setTimeout takes ms.
+        const int timeoutSet = stream->setTimeout(OTA_STREAM_TIMEOUT_SECONDS);
+        const int initialAvailable = stream->available();
+        const bool initialConnected = stream->connected();
+        Serial.printf("[OTA] stream=started attempt=%u http=%d content_length=%d timeout_s=%u timeout_result=%d available=%d connected=%u free_heap=%u free_psram=%u\n",
+                      (unsigned)attempt, firmwareCode, contentLength,
+                      (unsigned)OTA_STREAM_TIMEOUT_SECONDS, timeoutSet,
+                      initialAvailable, (unsigned)initialConnected,
+                      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+        if (timeoutSet < 0) {
+          Serial.printf("[OTA] download=failed attempt=%u reason=stream-timeout-setup http=%d content_length=%d available=%d connected=%u\n",
+                        (unsigned)attempt, firmwareCode, contentLength,
+                        initialAvailable, (unsigned)initialConnected);
+          firmwareHttp.end();
+          return false;
+        }
+
+        const remote_ota::ReadResult readResult = remote_ota::readStreamFully(
+            *stream, image, imageSize, OTA_STREAM_CHUNK_BYTES,
+            OTA_STREAM_NO_PROGRESS_MS, OTA_STREAM_TOTAL_DEADLINE_MS,
+            []() { return static_cast<uint32_t>(millis()); },
+            [](uint32_t waitMs) { vTaskDelay(pdMS_TO_TICKS(waitMs)); });
+        const int finalAvailable = stream->available();
+        const bool finalConnected = stream->connected();
+        firmwareHttp.end();
+        Serial.printf("[OTA] stream=%s attempt=%u reason=%s http=%d content_length=%d received=%u available=%d connected=%u elapsed_ms=%lu no_progress_ms=%lu free_heap=%u free_psram=%u\n",
+                      readResult.reason == remote_ota::ReadFailure::kComplete ? "complete" : "failed",
+                      (unsigned)attempt, remote_ota::readFailureName(readResult.reason),
+                      firmwareCode, contentLength, (unsigned)readResult.received,
+                      finalAvailable, (unsigned)finalConnected,
+                      (unsigned long)readResult.elapsedMs,
+                      (unsigned long)readResult.noProgressMs,
+                      (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+        if (readResult.reason != remote_ota::ReadFailure::kComplete ||
+            readResult.received != imageSize) return false;
+
+        const uint32_t hashStartedAt = millis();
+        mbedtls_sha256_context sha;
+        mbedtls_sha256_init(&sha);
+        int shaCode = mbedtls_sha256_starts_ret(&sha, 0);
+        size_t hashOffset = 0;
+        while (shaCode == 0 && hashOffset < imageSize) {
+          size_t hashBytes = imageSize - hashOffset;
+          if (hashBytes > OTA_STREAM_CHUNK_BYTES) hashBytes = OTA_STREAM_CHUNK_BYTES;
+          shaCode = mbedtls_sha256_update_ret(&sha, image + hashOffset, hashBytes);
+          hashOffset += hashBytes;
+        }
+        uint8_t digest[32] = {};
+        if (shaCode == 0) shaCode = mbedtls_sha256_finish_ret(&sha, digest);
+        mbedtls_sha256_free(&sha);
+        if (shaCode != 0) {
+          Serial.printf("[OTA] download=failed attempt=%u reason=sha256-error code=%d elapsed_ms=%lu\n",
+                        (unsigned)attempt, shaCode,
+                        (unsigned long)(millis() - hashStartedAt));
+          return false;
+        }
+        for (uint8_t i = 0; i < sizeof(digest); ++i)
+          snprintf(actualSha256 + i * 2, 3, "%02x", digest[i]);
+        actualSha256[64] = '\0';
+        Serial.printf("[OTA] phase=sha256 attempt=%u elapsed_ms=%lu bytes=%u\n",
+                      (unsigned)attempt, (unsigned long)(millis() - hashStartedAt),
+                      (unsigned)imageSize);
+        if (expectedSha256 != actualSha256) {
+          Serial.printf("[OTA] download=failed attempt=%u reason=sha256-mismatch expected=%s actual=%s\n",
+                        (unsigned)attempt, expectedSha256.c_str(), actualSha256);
+          return false;
+        }
+        Serial.printf("[OTA] sha256=verified attempt=%u bytes=%u\n",
+                      (unsigned)attempt, (unsigned)imageSize);
+        return true;
+      },
+      [](uint8_t failedAttempt) {
+        const uint32_t backoffMs = 1000UL * failedAttempt;
+        Serial.printf("[OTA] retry=scheduled failed_attempt=%u next_attempt=%u delay_ms=%lu free_heap=%u free_psram=%u\n",
+                      (unsigned)failedAttempt, (unsigned)failedAttempt + 1U,
+                      (unsigned long)backoffMs, (unsigned)ESP.getFreeHeap(),
+                      (unsigned)ESP.getFreePsram());
+        vTaskDelay(pdMS_TO_TICKS(backoffMs));
+      });
+
+  auto restoreWifiSleep = [&]() {
+    const bool sleepRestored = WiFi.setSleep(true);
+    Serial.printf("[OTA] wifi-sleep=restored result=%u elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                  (unsigned)sleepRestored,
+                  (unsigned long)(millis() - downloadStartedAt),
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+  };
+  if (!downloaded) {
+    restoreWifiSleep();
+    if (image != nullptr) heap_caps_free(image);
+    Serial.printf("[OTA] update=failed stage=download retries=%u elapsed_ms=%lu\n",
+                  (unsigned)OTA_DOWNLOAD_ATTEMPTS,
+                  (unsigned long)(millis() - downloadStartedAt));
     return;
   }
-  WiFiClient *stream = firmwareHttp.getStreamPtr();
-  uint8_t buffer[1024];
-  int remaining = contentLength;
-  size_t bytesReceived = 0;
+
+  const uint32_t updateBeginStartedAt = millis();
+  if (!Update.begin(imageSize, U_FLASH)) {
+    const uint8_t updateError = Update.getError();
+    const char* updateMessage = Update.errorString();
+    Serial.printf("[OTA] update=failed stage=begin bytes=%u error=%u:%s elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                  (unsigned)imageSize, (unsigned)updateError, updateMessage,
+                  (unsigned long)(millis() - updateBeginStartedAt),
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+    heap_caps_free(image);
+    restoreWifiSleep();
+    return;
+  }
+  Serial.printf("[OTA] phase=update-begin bytes=%u elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                (unsigned)imageSize,
+                (unsigned long)(millis() - updateBeginStartedAt),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+
+  const uint32_t flashStartedAt = millis();
   size_t bytesWritten = 0;
-  bool streamReadFailed = false;
   bool flashWriteFailed = false;
-  int shaUpdateCode = 0;
-  while (remaining > 0) {
-    const size_t requested = min<int>(sizeof(buffer), remaining);
-    const size_t received = stream->readBytes(buffer, requested);
-    if (received == 0) { streamReadFailed = true; break; }
-    bytesReceived += received;
-    shaUpdateCode = mbedtls_sha256_update_ret(&sha, buffer, received);
-    if (shaUpdateCode != 0) break;
-    const size_t written = Update.write(buffer, received);
+  while (bytesWritten < imageSize) {
+    size_t requested = imageSize - bytesWritten;
+    if (requested > OTA_STREAM_CHUNK_BYTES) requested = OTA_STREAM_CHUNK_BYTES;
+    const size_t written = Update.write(image + bytesWritten, requested);
     bytesWritten += written;
-    if (written != received) { flashWriteFailed = true; break; }
-    remaining -= received;
-  }
-  uint8_t digest[32] = {};
-  int shaFinishCode = 0;
-  if (!streamReadFailed && !flashWriteFailed && shaUpdateCode == 0 && remaining == 0)
-    shaFinishCode = mbedtls_sha256_finish_ret(&sha, digest);
-  mbedtls_sha256_free(&sha);
-  firmwareHttp.end();
-  if (streamReadFailed) {
-    Serial.printf("[OTA] update=failed stage=stream-read received=%u written=%u expected=%d remaining=%d\n",
-                  (unsigned)bytesReceived, (unsigned)bytesWritten, contentLength, remaining);
-    Update.abort();
-    return;
-  }
-  if (shaUpdateCode != 0) {
-    Serial.printf("[OTA] update=failed stage=sha256-update code=%d received=%u\n",
-                  shaUpdateCode, (unsigned)bytesReceived);
-    Update.abort();
-    return;
+    if (written != requested) {
+      flashWriteFailed = true;
+      break;
+    }
   }
   if (flashWriteFailed) {
     const uint8_t updateError = Update.getError();
     const char* updateMessage = Update.errorString();
-    Serial.printf("[OTA] update=failed stage=flash-write received=%u written=%u expected=%d error=%u:%s\n",
-                  (unsigned)bytesReceived, (unsigned)bytesWritten, contentLength,
-                  updateError, updateMessage);
+    Serial.printf("[OTA] update=failed stage=flash-write written=%u expected=%u error=%u:%s elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                  (unsigned)bytesWritten, (unsigned)imageSize,
+                  (unsigned)updateError, updateMessage,
+                  (unsigned long)(millis() - flashStartedAt),
+                  (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
     Update.abort();
+    heap_caps_free(image);
+    restoreWifiSleep();
     return;
   }
-  if (remaining != 0) {
-    Serial.printf("[OTA] update=failed stage=byte-count received=%u written=%u expected=%d remaining=%d\n",
-                  (unsigned)bytesReceived, (unsigned)bytesWritten, contentLength, remaining);
-    Update.abort();
-    return;
-  }
-  if (shaFinishCode != 0) {
-    Serial.printf("[OTA] update=failed stage=sha256-finish code=%d bytes=%u\n",
-                  shaFinishCode, (unsigned)bytesReceived);
-    Update.abort();
-    return;
-  }
-  char actualSha256[65];
-  for (uint8_t i = 0; i < sizeof(digest); ++i) snprintf(actualSha256 + i * 2, 3, "%02x", digest[i]);
-  if (expectedSha256 != actualSha256) {
-    Serial.printf("[OTA] update=failed stage=sha256 bytes=%u expected=%s actual=%s\n",
-                  (unsigned)bytesReceived, expectedSha256.c_str(), actualSha256);
-    Update.abort();
-    return;
-  }
+  Serial.printf("[OTA] phase=flash-write bytes=%u elapsed_ms=%lu free_heap=%u free_psram=%u\n",
+                (unsigned)bytesWritten,
+                (unsigned long)(millis() - flashStartedAt),
+                (unsigned)ESP.getFreeHeap(), (unsigned)ESP.getFreePsram());
+
+  const uint32_t finalizeStartedAt = millis();
   if (!Update.end(true)) {
     const uint8_t updateError = Update.getError();
     const char* updateMessage = Update.errorString();
-    Serial.printf("[OTA] update=failed stage=finalize bytes=%u error=%u:%s\n",
-                  (unsigned)bytesReceived, updateError, updateMessage);
+    Serial.printf("[OTA] update=failed stage=finalize bytes=%u error=%u:%s elapsed_ms=%lu\n",
+                  (unsigned)bytesWritten, (unsigned)updateError, updateMessage,
+                  (unsigned long)(millis() - finalizeStartedAt));
     Update.abort();
+    heap_caps_free(image);
+    restoreWifiSleep();
     return;
   }
-  Serial.printf("[OTA] sha256=verified installing=%s bytes=%u\n",
-                version.c_str(), (unsigned)bytesReceived);
+  Serial.printf("[OTA] phase=finalize elapsed_ms=%lu\n",
+                (unsigned long)(millis() - finalizeStartedAt));
+  restoreWifiSleep();
+  heap_caps_free(image);
+  Serial.printf("[OTA] update=installed version=%s bytes=%u sha256=%s\n",
+                version.c_str(), (unsigned)bytesWritten, actualSha256);
   Serial.printf("Installing remote firmware %s for %s\n", version.c_str(), TFT_REMOTE_UPDATE_CHANNEL);
   delay(250);
   ESP.restart();

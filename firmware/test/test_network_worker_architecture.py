@@ -4,6 +4,8 @@ import unittest
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = (ROOT / "firmware" / "src" / "main.cpp").read_text(encoding="utf-8")
+STREAM_LOGIC = (ROOT / "firmware" / "src" / "ota_stream_logic.h").read_text(encoding="utf-8")
+WORKER_SOURCE = (ROOT / "firmware" / "src" / "worker_clock_saver.cpp").read_text(encoding="utf-8")
 
 
 def function_body(signature):
@@ -65,18 +67,40 @@ class NetworkWorkerArchitectureTests(unittest.TestCase):
         self.assertIn("[OTA] check=current", ota)
         self.assertIn("[OTA] sha256=verified", ota)
 
-    def test_remote_ota_failures_report_distinct_stages(self):
+    def test_remote_ota_waits_for_body_and_retries_stream_failures(self):
         ota = function_body("void checkRemoteFirmwareUpdate(")
-        for stage in (
-            "firmware-http", "content-length", "begin", "stream-read",
-            "flash-write", "byte-count", "sha256", "finalize"
+        self.assertIn("remote_ota::readStreamFully", ota)
+        self.assertIn("remote_ota::runWithRetries", ota)
+        self.assertIn("stream->setTimeout(", SOURCE)
+        self.assertNotIn("stream->readBytes(", ota)
+        self.assertIn("stream->available()", SOURCE)
+        self.assertIn("stream->connected()", SOURCE)
+        self.assertIn("WiFi.setSleep(false)", SOURCE)
+        self.assertIn("WiFi.setSleep(true)", SOURCE)
+        self.assertIn("heap_caps_malloc", SOURCE)
+
+    def test_remote_ota_failures_report_transport_and_resource_context(self):
+        for value in (
+            "http=", "content_length=", "available=", "connected=",
+            "elapsed_ms=", "free_heap=", "free_psram=", "reason=%s"
         ):
-            self.assertIn(f"stage={stage}", ota)
+            self.assertIn(value, SOURCE)
+        for reason in ("peer-closed", "transport-error", "no-progress-timeout", "total-deadline"):
+            self.assertIn(reason, STREAM_LOGIC)
+        ota = function_body("void checkRemoteFirmwareUpdate(")
         self.assertIn("expected=%s actual=%s", ota)
         finalize = ota.index("if (!Update.end(true))")
         error_capture = ota.index("Update.errorString()", finalize)
         abort = ota.index("Update.abort()", finalize)
         self.assertLess(error_capture, abort)
+
+    def test_worker_pause_transitions_are_serial_visible(self):
+        self.assertIn('[WORKER] pause=start kind=%s duration_ms=%lu', WORKER_SOURCE)
+        self.assertIn('[WORKER] pause=end kind=%s elapsed_ms=%lu', WORKER_SOURCE)
+        self.assertIn(
+            '[WORKER] pause=interrupted kind=%s elapsed_ms=%lu reason=minute-change',
+            WORKER_SOURCE,
+        )
 
     def test_sparta_diagnostic_bootstrap_profile_is_1_3_34(self):
         config = (ROOT / "firmware" / "platformio.ini").read_text(encoding="utf-8")
