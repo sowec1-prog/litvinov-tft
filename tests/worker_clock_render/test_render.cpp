@@ -61,6 +61,16 @@ static void frame(Adafruit_ILI9341& actual, Adafruit_ILI9341& expected,
  else { maxBitmaps=std::max(maxBitmaps,actual.bitmaps); maxWrites=std::max(maxWrites,actual.writes); totalWrites+=actual.writes; }
 }
 #if !defined(TEST_LEGACY_BASELINE)
+static_assert(worker_clock_saver::chooseWorkerBreakActivity(0) ==
+                  worker_clock_saver::WorkerBreakActivity::kSmoke,
+              "random choice zero selects the existing smoke animation");
+static_assert(worker_clock_saver::chooseWorkerBreakActivity(1) ==
+                  worker_clock_saver::WorkerBreakActivity::kSleep,
+              "random choice one selects sleep");
+static_assert(worker_clock_saver::chooseWorkerBreakActivity(2) ==
+                  worker_clock_saver::WorkerBreakActivity::kSit,
+              "random choice two selects sitting");
+
 static void segmentTransferPlannerTest() {
  const worker_clock_saver::SegmentTransferPlan compatible=
      worker_clock_saver::buildSegmentTransferPlan(
@@ -84,6 +94,17 @@ static void segmentTransferPlannerTest() {
  require(rollover.directPairCount==4 &&
          worker_clock_saver::directTransferTargetsKeepOrientation(rollover),
          "rollover plan keeps all direct transfers orientation-compatible");
+ const worker_clock_saver::ClockMasks mixedOrientation={0x06,0x01,0x00,0x00};
+ require(worker_clock_saver::pickVisibleSegmentSlot(mixedOrientation,0)==7,
+         "rest placement prefers a visible horizontal segment over vertical segments");
+ const worker_clock_saver::ClockMasks sparse={0x01,0x00,0x08,0x00};
+ require(worker_clock_saver::pickVisibleSegmentSlot(sparse,0)==0,
+         "first visible segment can be selected as a rest seat");
+ require(worker_clock_saver::pickVisibleSegmentSlot(sparse,1)==17,
+         "random location selection can choose another visible segment");
+ require(worker_clock_saver::pickVisibleSegmentSlot(
+             worker_clock_saver::ClockMasks{0,0,0,0},0)==0xFF,
+         "empty clock falls back to the existing smoke animation");
 }
 static uint16_t expectedTwilightTopColor(const tm& t) {
  const worker_clock_saver::SolarTimes solar=worker_clock_saver::solarTimes(
@@ -302,6 +323,119 @@ static void workerBreakTest(Adafruit_ILI9341& actual) {
  preview(actual,"preview-worker-after-break.ppm");
 }
 
+static void workerRestActivityTest(Adafruit_ILI9341& actual) {
+ worker_clock_saver::setBreaksEnabledForTest(true);
+ worker_clock_saver::setSolarLocation(1000.0,0.0);
+ tm t={}; t.tm_year=126; t.tm_yday=171; t.tm_hour=12; t.tm_min=0;
+ uint32_t now=1000;
+
+ // Sleep stays active for 29.999 seconds, then ends at the 30-second cap.
+ worker_clock_saver::reset();
+ worker_clock_saver::setBreakRandomValueForTest(1);
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ worker_clock_saver::draw(actual,&t,true,now);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest() &&
+         worker_clock_saver::workerBreakActivityForTest()==
+             static_cast<uint8_t>(worker_clock_saver::WorkerBreakActivity::kSleep),
+         "random break choice can start sleeping");
+ require(containsColor(actual,0xCE79),"sleep draws its small Zzz marker");
+ require(countColorInRows(actual,0xCE79,170,184)>0,
+         "sleeping worker lies on the ground below the clock segments");
+ std::vector<uint16_t> sleepFrame(actual.pixels.begin(),actual.pixels.end());
+ preview(actual,"preview-worker-sleep.ppm");
+ now+=29999; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest() &&
+         containsColor(actual,0xCE79),"sleep remains visible before its 30-second cap");
+ now+=1; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(!worker_clock_saver::workerBreakActiveForTest() &&
+         !containsColor(actual,0xCE79),"sleep ends at the 30-second cap with no Zzz residue");
+ require(actual.clears==0 && actual.blackouts==0 && actual.intermediate==0,
+         "sleep frames update without clearing, blanking, or intermediate colors");
+
+ // Sitting keeps the worker on a segment and animates the hanging legs.
+ worker_clock_saver::reset();
+ worker_clock_saver::setBreakRandomValueForTest(2);
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ now=1000; worker_clock_saver::draw(actual,&t,true,now);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest() &&
+         worker_clock_saver::workerBreakActivityForTest()==
+             static_cast<uint8_t>(worker_clock_saver::WorkerBreakActivity::kSit),
+         "random break choice can start sitting");
+ std::vector<uint16_t> sitFrame(actual.pixels.begin(),actual.pixels.end());
+ preview(actual,"preview-worker-sit-0.ppm");
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(actual.pixels!=sitFrame,"sitting legs swing between frames");
+ require(actual.clears==0 && actual.blackouts==0 && actual.intermediate==0,
+         "sitting frames update without flicker or intermediate colors");
+ preview(actual,"preview-worker-sit-1.ppm");
+
+ // A sit selection must not land on vertical-only digits.
+ worker_clock_saver::reset();
+ worker_clock_saver::setBreakRandomValueForTest(2);
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ t.tm_hour=11; t.tm_min=11; now=1000;
+ worker_clock_saver::draw(actual,&t,true,now);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest() &&
+         worker_clock_saver::workerBreakActivityForTest()==
+             static_cast<uint8_t>(worker_clock_saver::WorkerBreakActivity::kSmoke),
+         "sitting falls back to the existing smoke break when no horizontal segment is lit");
+
+ // The next minute cancels sleep before any further rest frame is drawn.
+ worker_clock_saver::reset();
+ worker_clock_saver::setBreakRandomValueForTest(1);
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ now=1000; t.tm_hour=12; t.tm_min=0; worker_clock_saver::draw(actual,&t,true,now);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest(),"sleep starts before minute boundary");
+ now+=5000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest(),"sleep remains active before minute boundary");
+ const float xBeforeWake=worker_clock_saver::workerXForTest();
+ t.tm_min=1; now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(!worker_clock_saver::workerBreakActiveForTest(),
+         "minute change cancels sleep on its first render tick");
+ require(worker_clock_saver::workerSegmentTransitionActiveForTest(),
+         "minute change queues segment work without a rest delay");
+ require(worker_clock_saver::workerYForTest()==164.0f,
+         "worker stands on the floor when the minute changes");
+ require(!containsColor(actual,0xCE79),"Zzz disappears on the wake frame");
+ const float xAfterWake=worker_clock_saver::workerXForTest();
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(xAfterWake!=xBeforeWake && worker_clock_saver::workerXForTest()!=xAfterWake,
+         "worker stands immediately and moves toward the new minute next frame");
+ require(actual.clears==0 && actual.blackouts==0 && actual.intermediate==0,
+         "wake and transition frames remain flicker-free");
+ preview(actual,"preview-worker-wake.ppm");
+
+ // Waking from the segment also clears the old pose before moving to work.
+ worker_clock_saver::reset();
+ worker_clock_saver::setBreakRandomValueForTest(2);
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ t.tm_hour=12; t.tm_min=0; now=1000;
+ worker_clock_saver::draw(actual,&t,true,now);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest() &&
+         worker_clock_saver::workerBreakActivityForTest()==
+             static_cast<uint8_t>(worker_clock_saver::WorkerBreakActivity::kSit),
+         "sitting break is active before the minute changes");
+ t.tm_min=1; now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(!worker_clock_saver::workerBreakActiveForTest() &&
+         worker_clock_saver::workerSegmentTransitionActiveForTest() &&
+         worker_clock_saver::workerYForTest()==164.0f,
+         "minute change wakes the seated worker and starts segment work immediately");
+ require(!containsColor(actual,0xCE79) && actual.clears==0 &&
+         actual.blackouts==0 && actual.intermediate==0,
+         "waking from a segment leaves no rest pixels or flicker");
+ preview(actual,"preview-worker-sit-wake.ppm");
+}
+
 static std::vector<uint16_t> workerImageAfterIntervals(
     Adafruit_ILI9341& actual, uint32_t intervalMs, unsigned intervalCount) {
  worker_clock_saver::reset();
@@ -419,6 +553,7 @@ int main() {
  solarFrame(actual,sky,"preview-sky-night.ppm",0x1106,50420);
  ladderPlacementTest(actual);
  workerBreakTest(actual);
+ workerRestActivityTest(actual);
  legacyLayoutLadderPlacementTest(actual);
  taskAwareWorkerMotionTest(actual);
  workerElapsedTimeInvariantTest(actual);

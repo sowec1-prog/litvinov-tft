@@ -47,3 +47,20 @@ static_assert(directTransferCompatible(0, 3),
               "horizontal segments can transfer directly");
 static_assert(!directTransferCompatible(1, 0),
               "horizontal and vertical segments must use the crate");
+
+static_assert(chooseWorkerBreakActivity(0) == WorkerBreakActivity::kSmoke,
+              "break choice zero preserves the cigarette break");
+static_assert(chooseWorkerBreakActivity(1) == WorkerBreakActivity::kSleep,
+              "break choice one selects sleep");
+static_assert(chooseWorkerBreakActivity(2) == WorkerBreakActivity::kSit,
+              "break choice two selects sitting");
+static_assert(chooseWorkerBreakActivity(3) == WorkerBreakActivity::kSmoke,
+              "break choices wrap evenly across all three activities");
+static_assert(workerBreakDurationMs(WorkerBreakActivity::kSmoke) == 6000,
+              "existing cigarette break duration is preserved");
+static_assert(workerBreakDurationMs(WorkerBreakActivity::kSleep) == 30000,
+              "sleep is capped at thirty seconds");
+static_assert(!workerBreakExpired(WorkerBreakActivity::kSleep, 29999),
+              "sleep remains active just before its cap");
+static_assert(workerBreakExpired(WorkerBreakActivity::kSleep, 30000),
+              "sleep ends exactly at its thirty-second cap");

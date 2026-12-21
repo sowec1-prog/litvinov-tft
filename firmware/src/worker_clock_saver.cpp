@@ -2,6 +2,9 @@
 
 #include <pgmspace.h>
 #include <string.h>
+#ifndef WORKER_CLOCK_RENDER_TEST
+#include <esp_system.h>
+#endif
 #include "worker_clock_frames.h"
 #include "worker_clock_saver_logic.h"
 #include "sky_logic.h"
@@ -39,7 +42,6 @@ constexpr uint8_t kCrateVisibleSlots = 24;
 constexpr uint32_t kCrateActionDurationMs = 560;
 constexpr uint32_t kWorkDurationMs =
     WORKER_WORK_FRAME_COUNT * WORKER_FRAME_MS * kHammerCyclesPerSegment;
-constexpr uint32_t kWorkerBreakDurationMs = 6000;
 constexpr uint32_t kWorkerBreakIntervalMinMs = 240000;
 constexpr uint16_t kBackground = ILI9341_BLACK;
 constexpr uint16_t kSegmentColor = ILI9341_WHITE;
@@ -102,6 +104,14 @@ constexpr bool gDirectTransfersEnabled = true;
 #endif
 uint32_t gWorkerBreakStartedAt = 0;
 uint32_t gWorkerBreakDueAt = 0;
+WorkerBreakActivity gWorkerBreakActivity = WorkerBreakActivity::kNone;
+int16_t gWorkerBreakX = 0;
+int16_t gWorkerBreakY = 0;
+uint8_t gWorkerBreakSegmentSlot = 0xFF;
+#ifdef WORKER_CLOCK_RENDER_TEST
+uint32_t gTestBreakRandomValue = 0;
+bool gTestBreakRandomValueSet = false;
+#endif
 uint8_t gVisibleMasks[kDigitCount] = {0, 0, 0, 0};
 uint8_t gTargetMasks[kDigitCount] = {0, 0, 0, 0};
 uint8_t gChangeSlots[kBuildSlotCount] = {};
@@ -179,12 +189,68 @@ bool deadlineReached(uint32_t nowMs, uint32_t deadline) {
   return static_cast<int32_t>(nowMs - deadline) >= 0;
 }
 
+uint32_t nextBreakRandomValue() {
+#ifdef WORKER_CLOCK_RENDER_TEST
+  if (gTestBreakRandomValueSet) {
+    gTestBreakRandomValueSet = false;
+    return gTestBreakRandomValue;
+  }
+  return 0;
+#else
+  return esp_random();
+#endif
+}
+
+void setSittingRestAnchor(uint32_t randomValue) {
+  const ClockMasks visible = {gVisibleMasks[0], gVisibleMasks[1],
+                               gVisibleMasks[2], gVisibleMasks[3]};
+  const uint8_t slot = pickVisibleSegmentSlot(visible, randomValue >> 2);
+  gWorkerBreakSegmentSlot = slot;
+  if (slot == 0xFF ||
+      (slot % kSegmentsPerDigit != 0 && slot % kSegmentsPerDigit != 3 &&
+       slot % kSegmentsPerDigit != 6)) {
+    gWorkerBreakActivity = WorkerBreakActivity::kSmoke;
+    gWorkerBreakSegmentSlot = 0xFF;
+    return;
+  }
+
+  const uint8_t segment = slot % kSegmentsPerDigit;
+  const int16_t* rect = kSegmentRects[segment];
+  const int16_t sceneYOffset = gSolarLayoutActive ? kSolarSceneYOffset : 0;
+  const int16_t segmentCenterY = kDigitTopY + sceneYOffset + rect[1] + rect[3] / 2;
+  gWorkerBreakX = segmentCenterX(slot) - kWorkerDisplayWidth / 2;
+  gWorkerBreakY = segmentCenterY - 15;
+}
+
+void restoreWorkerFromBreakPosition() {
+  if (gWorkerBreakActivity == WorkerBreakActivity::kSleep ||
+      gWorkerBreakActivity == WorkerBreakActivity::kSit) {
+    gWorkerX = static_cast<float>(gWorkerBreakX);
+    gWorkerY = kWorkerGroundY;
+    gWorkerAtLadder = false;
+    gWorkerLadderDigit = -1;
+    gWorkerLadderOnLeft = false;
+    gWorkerFacingLeft = gWorkerDirection < 0;
+  }
+}
+
+void finishWorkerBreak(uint32_t nowMs) {
+  restoreWorkerFromBreakPosition();
+  gWorkerBreakActive = false;
+  gWorkerBreakActivity = WorkerBreakActivity::kNone;
+  gWorkerBreakScheduleSet = true;
+  gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
+}
+
 void beginTransition(const uint8_t targetMasks[kDigitCount], uint32_t minuteKey,
                      uint32_t nowMs) {
   gMinuteKey = minuteKey;
   gHasMinuteKey = true;
   if (gWorkerBreakActive) {
+    restoreWorkerFromBreakPosition();
     gWorkerBreakActive = false;
+    gWorkerBreakActivity = WorkerBreakActivity::kNone;
+    gWorkerBreakSegmentSlot = 0xFF;
     gWorkerBreakScheduleSet = true;
     gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
   }
@@ -324,10 +390,11 @@ void advanceWorker(uint32_t nowMs) {
   const float step = speed * deltaMs / 1000.0f;
 
   if (gWorkerBreakActive) {
-    if (nowMs - gWorkerBreakStartedAt < kWorkerBreakDurationMs) return;
-    gWorkerBreakActive = false;
-    gWorkerBreakScheduleSet = true;
-    gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
+    if (!workerBreakExpired(gWorkerBreakActivity,
+                            nowMs - gWorkerBreakStartedAt)) {
+      return;
+    }
+    finishWorkerBreak(nowMs);
   }
 
   if (gChangeIndex >= gChangeCount) {
@@ -351,6 +418,20 @@ void advanceWorker(uint32_t nowMs) {
         gWorkerBreakScheduleSet = true;
         gWorkerBreakDueAt = nowMs + workerBreakIntervalMs();
       } else if (deadlineReached(nowMs, gWorkerBreakDueAt)) {
+        const uint32_t randomValue = nextBreakRandomValue();
+        gWorkerBreakActivity = chooseWorkerBreakActivity(randomValue);
+        gWorkerBreakX = static_cast<int16_t>(gWorkerX + 0.5f);
+        gWorkerBreakY = static_cast<int16_t>(gWorkerY + 0.5f);
+        gWorkerBreakSegmentSlot = 0xFF;
+        if (gWorkerBreakActivity == WorkerBreakActivity::kSleep) {
+          const int16_t sceneYOffset =
+              gSolarLayoutActive ? kSolarSceneYOffset : 0;
+          gWorkerBreakSegmentSlot = 0xFF;
+          gWorkerBreakY = static_cast<int16_t>(
+              kWorkerGroundY + sceneYOffset + 4);
+        } else if (gWorkerBreakActivity == WorkerBreakActivity::kSit) {
+          setSittingRestAnchor(randomValue);
+        }
         gWorkerBreakActive = true;
         gWorkerBreakStartedAt = nowMs;
         return;
@@ -522,6 +603,58 @@ void drawWorkerScaled(Adafruit_GFX& display, int16_t x, int16_t y, uint8_t frame
   }
 }
 
+uint8_t poseX(uint8_t localX, bool mirrorHorizontally) {
+  return mirrorHorizontally ? kWorkerDisplayWidth - 1 - localX : localX;
+}
+
+void drawWorkerLying(Adafruit_GFX& display, int16_t x, int16_t y,
+                     bool mirrorHorizontally) {
+  const uint16_t color = kBreakSmokeColor;
+  display.fillCircle(x + poseX(3, mirrorHorizontally), y + 13, 3, color);
+  display.fillRect(x + 6, y + 10, 7, 6, color);
+  display.drawLine(x + poseX(7, mirrorHorizontally), y + 11,
+                   x + poseX(11, mirrorHorizontally), y + 8, color);
+  display.drawLine(x + poseX(7, mirrorHorizontally), y + 14,
+                   x + poseX(11, mirrorHorizontally), y + 17, color);
+  display.drawLine(x + poseX(12, mirrorHorizontally), y + 10,
+                   x + poseX(18, mirrorHorizontally), y + 9, color);
+  display.drawLine(x + poseX(12, mirrorHorizontally), y + 14,
+                   x + poseX(18, mirrorHorizontally), y + 16, color);
+}
+
+void drawWorkerSitting(Adafruit_GFX& display, int16_t x, int16_t y,
+                       bool mirrorHorizontally, uint32_t nowMs) {
+  static const int8_t kLegSwing[4] = {0, 1, 0, -1};
+  const int8_t swing = kLegSwing[(nowMs / kFrameIntervalMs) % 4U];
+  display.fillCircle(x + poseX(10, mirrorHorizontally), y + 3, 3,
+                     kBreakSmokeColor);
+  display.fillRect(x + 6, y + 6, 8, 7, kBreakSmokeColor);
+  display.drawLine(x + poseX(7, mirrorHorizontally), y + 8,
+                   x + poseX(4, mirrorHorizontally), y + 12,
+                   kBreakSmokeColor);
+  display.drawLine(x + poseX(13, mirrorHorizontally), y + 8,
+                   x + poseX(16, mirrorHorizontally), y + 12,
+                   kBreakSmokeColor);
+  display.drawFastHLine(x + 6, y + 13, 9, kBreakSmokeColor);
+  display.drawLine(x + poseX(8, mirrorHorizontally), y + 13,
+                   x + poseX(static_cast<uint8_t>(8 + swing), mirrorHorizontally),
+                   y + 19, kBreakSmokeColor);
+  display.drawLine(x + poseX(13, mirrorHorizontally), y + 13,
+                   x + poseX(static_cast<uint8_t>(13 - swing), mirrorHorizontally),
+                   y + 19, kBreakSmokeColor);
+}
+
+void drawSleepZzz(Adafruit_GFX& display, int16_t x, int16_t y,
+                  uint32_t nowMs) {
+  const uint8_t phase = static_cast<uint8_t>((nowMs / 700U) % 4U);
+  const int8_t drift = phase == 0 ? 0 : (phase == 1 ? 1 : (phase == 2 ? 2 : 1));
+  display.setTextColor(kBreakSmokeColor);
+  display.setTextSize(1);
+  display.setTextWrap(false);
+  display.setCursor(x + 10 + drift, y - 10 - phase);
+  display.print("Zzz");
+}
+
 void drawCigaretteBreak(Adafruit_GFX& display, int16_t x, int16_t y,
                         bool mirrorHorizontally, uint32_t nowMs) {
   const int16_t handX = mirrorHorizontally ? x + 1 : x + 14;
@@ -554,6 +687,10 @@ void prepareInitialTime(const uint8_t targetMasks[kDigitCount], uint32_t minuteK
   gWorkerBreakScheduleSet = false;
   gWorkerBreakStartedAt = 0;
   gWorkerBreakDueAt = 0;
+  gWorkerBreakActivity = WorkerBreakActivity::kNone;
+  gWorkerBreakX = 0;
+  gWorkerBreakY = 0;
+  gWorkerBreakSegmentSlot = 0xFF;
   gTaskPhase = TaskPhase::kIdle;
   gCarryingSegment = false;
   gLastMotionAt = nowMs;
@@ -962,6 +1099,14 @@ void reset() {
   gWorkerBreakScheduleSet = false;
   gWorkerBreakStartedAt = 0;
   gWorkerBreakDueAt = 0;
+  gWorkerBreakActivity = WorkerBreakActivity::kNone;
+  gWorkerBreakX = 0;
+  gWorkerBreakY = 0;
+  gWorkerBreakSegmentSlot = 0xFF;
+#ifdef WORKER_CLOCK_RENDER_TEST
+  gTestBreakRandomValue = 0;
+  gTestBreakRandomValueSet = false;
+#endif
   gChangeCount = 0;
   gChangeIndex = 0;
   gTaskPhase = TaskPhase::kIdle;
@@ -989,6 +1134,31 @@ void setTaskAwareMotionForTest(bool enabled) {
 
 void setDirectTransfersEnabledForTest(bool enabled) {
   gDirectTransfersEnabled = enabled;
+}
+
+void setBreakRandomValueForTest(uint32_t randomValue) {
+  gTestBreakRandomValue = randomValue;
+  gTestBreakRandomValueSet = true;
+}
+
+bool workerBreakActiveForTest() {
+  return gWorkerBreakActive;
+}
+
+uint8_t workerBreakActivityForTest() {
+  return static_cast<uint8_t>(gWorkerBreakActivity);
+}
+
+bool workerSegmentTransitionActiveForTest() {
+  return gChangeIndex < gChangeCount;
+}
+
+float workerXForTest() {
+  return gWorkerX;
+}
+
+float workerYForTest() {
+  return gWorkerY;
 }
 #endif
 
@@ -1057,18 +1227,35 @@ void drawScene(Adafruit_GFX& display, const struct tm* localTime, bool timeValid
 
   const bool runningToChange = gTaskAwareMotion &&
       gChangeIndex < gChangeCount && !gWorkerWorking;
+  const bool restingPose = gWorkerBreakActive &&
+      (gWorkerBreakActivity == WorkerBreakActivity::kSleep ||
+       gWorkerBreakActivity == WorkerBreakActivity::kSit);
   const uint32_t walkFrameMs = !gTaskAwareMotion ? WORKER_FRAME_MS
       : (runningToChange ? kWorkerRunFrameMs : kWorkerPatrolFrameMs);
-  const uint8_t frame = gWorkerBreakActive
+  const uint8_t frame = gWorkerBreakActive &&
+          gWorkerBreakActivity == WorkerBreakActivity::kSmoke
       ? 0
       : gWorkerWorking
           ? WORKER_WALK_FRAME_COUNT +
                 ((nowMs - gWorkStartedAt) / WORKER_FRAME_MS) % WORKER_WORK_FRAME_COUNT
           : (nowMs / walkFrameMs) % WORKER_WALK_FRAME_COUNT;
-  const int16_t workerX = static_cast<int16_t>(gWorkerX + 0.5f);
-  const int16_t workerY = static_cast<int16_t>(gWorkerY + 0.5f) + sceneYOffset;
-  drawWorkerScaled(display, workerX, workerY, frame, gWorkerFacingLeft);
-  if (gWorkerBreakActive) {
+  const int16_t workerX = restingPose
+      ? gWorkerBreakX : static_cast<int16_t>(gWorkerX + 0.5f);
+  const int16_t workerY = restingPose
+      ? gWorkerBreakY
+      : static_cast<int16_t>(gWorkerY + 0.5f) + sceneYOffset;
+  if (gWorkerBreakActive &&
+      gWorkerBreakActivity == WorkerBreakActivity::kSleep) {
+    drawWorkerLying(display, workerX, workerY, gWorkerFacingLeft);
+    drawSleepZzz(display, workerX, workerY, nowMs);
+  } else if (gWorkerBreakActive &&
+             gWorkerBreakActivity == WorkerBreakActivity::kSit) {
+    drawWorkerSitting(display, workerX, workerY, gWorkerFacingLeft, nowMs);
+  } else {
+    drawWorkerScaled(display, workerX, workerY, frame, gWorkerFacingLeft);
+  }
+  if (gWorkerBreakActive &&
+      gWorkerBreakActivity == WorkerBreakActivity::kSmoke) {
     drawCigaretteBreak(display, workerX, workerY, gWorkerFacingLeft, nowMs);
   }
   drawCarriedSegment(display, workerX, workerY);

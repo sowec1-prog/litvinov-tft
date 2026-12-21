@@ -99,6 +99,54 @@ constexpr uint8_t transitionAdditionCount(ClockMasks before, ClockMasks after) {
       countSegments(after.digit3 & static_cast<uint8_t>(~before.digit3)));
 }
 
+enum class WorkerBreakActivity : uint8_t {
+  kNone,
+  kSmoke,
+  kSleep,
+  kSit
+};
+
+constexpr WorkerBreakActivity chooseWorkerBreakActivity(uint32_t randomValue) {
+  return static_cast<WorkerBreakActivity>(1U + randomValue % 3U);
+}
+
+constexpr uint32_t workerBreakDurationMs(WorkerBreakActivity activity) {
+  return activity == WorkerBreakActivity::kSleep ? 30000U : 6000U;
+}
+
+constexpr bool workerBreakExpired(WorkerBreakActivity activity,
+                                  uint32_t elapsedMs) {
+  return elapsedMs >= workerBreakDurationMs(activity);
+}
+
+inline uint8_t pickVisibleSegmentSlot(ClockMasks masks, uint32_t randomValue) {
+  const uint8_t digits[4] = {
+      masks.digit0, masks.digit1, masks.digit2, masks.digit3};
+  uint8_t visibleCount = 0;
+  uint8_t horizontalCount = 0;
+  for (uint8_t digit = 0; digit < 4; ++digit) {
+    visibleCount = static_cast<uint8_t>(visibleCount + countSegments(digits[digit]));
+    horizontalCount = static_cast<uint8_t>(horizontalCount +
+        ((digits[digit] & 0x01U) != 0) + ((digits[digit] & 0x08U) != 0) +
+        ((digits[digit] & 0x40U) != 0));
+  }
+  if (visibleCount == 0) return 0xFF;
+
+  const bool hasHorizontal = horizontalCount != 0;
+  const uint8_t candidateCount = hasHorizontal ? horizontalCount : visibleCount;
+  uint8_t selected = static_cast<uint8_t>(randomValue % candidateCount);
+  for (uint8_t digit = 0; digit < 4; ++digit) {
+    for (uint8_t segment = 0; segment < 7; ++segment) {
+      const bool horizontal = segment == 0 || segment == 3 || segment == 6;
+      if ((digits[digit] & (1U << segment)) == 0 ||
+          (hasHorizontal && !horizontal)) continue;
+      if (selected == 0) return static_cast<uint8_t>(digit * 7 + segment);
+      --selected;
+    }
+  }
+  return 0xFF;
+}
+
 constexpr uint8_t kMaxClockSegments = 4 * 7;
 struct SegmentTransferPlan {
   uint8_t slots[kMaxClockSegments];
