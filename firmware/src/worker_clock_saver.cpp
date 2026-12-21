@@ -3,6 +3,7 @@
 #include <pgmspace.h>
 #include <string.h>
 #ifndef WORKER_CLOCK_RENDER_TEST
+#include <Arduino.h>
 #include <esp_system.h>
 #endif
 #include "worker_clock_frames.h"
@@ -185,6 +186,15 @@ uint32_t workerBreakIntervalMs() {
   return kWorkerBreakIntervalMinMs + (gMinuteKey % 4U) * 60000UL;
 }
 
+const char* workerBreakName(WorkerBreakActivity activity) {
+  switch (activity) {
+    case WorkerBreakActivity::kSmoke: return "smoke";
+    case WorkerBreakActivity::kSleep: return "sleep";
+    case WorkerBreakActivity::kSit: return "sit";
+    default: return "none";
+  }
+}
+
 bool deadlineReached(uint32_t nowMs, uint32_t deadline) {
   return static_cast<int32_t>(nowMs - deadline) >= 0;
 }
@@ -235,6 +245,12 @@ void restoreWorkerFromBreakPosition() {
 }
 
 void finishWorkerBreak(uint32_t nowMs) {
+#ifndef WORKER_CLOCK_RENDER_TEST
+  Serial.printf("[WORKER] pause=end kind=%s elapsed_ms=%lu\n",
+                workerBreakName(gWorkerBreakActivity),
+                static_cast<unsigned long>(nowMs - gWorkerBreakStartedAt));
+#endif
+
   restoreWorkerFromBreakPosition();
   gWorkerBreakActive = false;
   gWorkerBreakActivity = WorkerBreakActivity::kNone;
@@ -247,6 +263,11 @@ void beginTransition(const uint8_t targetMasks[kDigitCount], uint32_t minuteKey,
   gMinuteKey = minuteKey;
   gHasMinuteKey = true;
   if (gWorkerBreakActive) {
+#ifndef WORKER_CLOCK_RENDER_TEST
+    Serial.printf("[WORKER] pause=interrupted kind=%s elapsed_ms=%lu reason=minute-change\n",
+                  workerBreakName(gWorkerBreakActivity),
+                  static_cast<unsigned long>(nowMs - gWorkerBreakStartedAt));
+#endif
     restoreWorkerFromBreakPosition();
     gWorkerBreakActive = false;
     gWorkerBreakActivity = WorkerBreakActivity::kNone;
@@ -434,6 +455,12 @@ void advanceWorker(uint32_t nowMs) {
         }
         gWorkerBreakActive = true;
         gWorkerBreakStartedAt = nowMs;
+#ifndef WORKER_CLOCK_RENDER_TEST
+        Serial.printf("[WORKER] pause=start kind=%s duration_ms=%lu",
+                      workerBreakName(gWorkerBreakActivity),
+                      static_cast<unsigned long>(workerBreakDurationMs(gWorkerBreakActivity)));
+        Serial.println();
+#endif
         return;
       }
     }
