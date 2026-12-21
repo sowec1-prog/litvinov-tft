@@ -456,10 +456,13 @@ void advanceWorker(uint32_t nowMs) {
         gWorkerBreakActive = true;
         gWorkerBreakStartedAt = nowMs;
 #ifndef WORKER_CLOCK_RENDER_TEST
-        Serial.printf("[WORKER] pause=start kind=%s duration_ms=%lu",
-                      workerBreakName(gWorkerBreakActivity),
-                      static_cast<unsigned long>(workerBreakDurationMs(gWorkerBreakActivity)));
-        Serial.println();
+        if (gWorkerBreakActivity == WorkerBreakActivity::kSleep) {
+          Serial.println("[WORKER] pause=start kind=sleep duration=until-minute-change");
+        } else {
+          Serial.printf("[WORKER] pause=start kind=%s duration_ms=%lu\n",
+                        workerBreakName(gWorkerBreakActivity),
+                        static_cast<unsigned long>(workerBreakDurationMs(gWorkerBreakActivity)));
+        }
 #endif
         return;
       }

@@ -25,6 +25,8 @@
 #include <XPT2046_Touchscreen.h>
 #include <U8g2_for_Adafruit_GFX.h>
 #include <ArduinoJson.h>
+#include "hockey_log_logic.h"
+#include "hockey_poll_logic.h"
 #include "ota_stream_logic.h"
 #include "preview_icons.h"
 #include "hockey_team_logos.h"
@@ -185,6 +187,7 @@ struct MatchData {
   bool cached = false;
 };
 MatchData match;
+bool hockeyDataLoaded = false;
 
 void persistSelectedScreen() {
   Preferences uiPreferences;
@@ -464,6 +467,35 @@ uint32_t currentEpoch() {
   time_t now = 0;
   time(&now);
   return now > 0 ? static_cast<uint32_t>(now) : 0;
+}
+
+bool isCurrentLocalMatchDay(uint32_t matchStartEpoch) {
+  // Recheck each second so the 30-minute schedule flips at local midnight.
+  static bool cacheValid = false;
+  static bool cachedMatchDay = false;
+  static uint32_t cachedMatchStartEpoch = 0;
+  static uint32_t lastCheckMillis = 0;
+  const uint32_t nowMillis = millis();
+  if (!cacheValid || cachedMatchStartEpoch != matchStartEpoch ||
+      nowMillis - lastCheckMillis >= 1000UL) {
+    cacheValid = true;
+    cachedMatchStartEpoch = matchStartEpoch;
+    lastCheckMillis = nowMillis;
+    cachedMatchDay = false;
+
+    const uint32_t nowEpoch = currentEpoch();
+    if (nowEpoch < 1700000000UL || matchStartEpoch < 1700000000UL) return false;
+    const time_t nowTime = static_cast<time_t>(nowEpoch);
+    const time_t startTime = static_cast<time_t>(matchStartEpoch);
+    struct tm nowLocal = {};
+    struct tm startLocal = {};
+    if (localtime_r(&nowTime, &nowLocal) == nullptr ||
+        localtime_r(&startTime, &startLocal) == nullptr) return false;
+    cachedMatchDay = hockey_poll_logic::sameLocalCalendarDay(
+        nowLocal.tm_year, nowLocal.tm_yday,
+        startLocal.tm_year, startLocal.tm_yday);
+  }
+  return cachedMatchDay;
 }
 
 void persistMatchStartEpoch(uint32_t epoch) {
@@ -1395,11 +1427,22 @@ void applySportFetch(const NetworkResult& result) {
   persistMatchStartEpoch(match.matchStartEpoch);
   preMatchMonitoring = match.state != "live" && matchWakeWindowActive();
   match.cached = doc["cached"] | false;
+  if (result.requestedScreen == HOCKEY) hockeyDataLoaded = true;
   handleGoalCue();
   handleFootballScoreCue();
-  Serial.printf("%s: %s %s-%s %s\n", sport, match.state.c_str(),
-                match.homeCode.c_str(), match.awayCode.c_str(),
-                match.statusText.c_str());
+  if (result.requestedScreen == HOCKEY) {
+    char hockeyLog[320];
+    hockey_log_logic::formatHockeySerialLog(
+        hockeyLog, sizeof(hockeyLog), match.state.c_str(),
+        match.homeCode.c_str(), match.awayCode.c_str(),
+        match.scoreHome, match.scoreAway, match.periodText.c_str(),
+        match.statusText.c_str(), match.liveEvent.c_str(), match.penaltyText.c_str());
+    Serial.println(hockeyLog);
+  } else {
+    Serial.printf("%s: %s %s-%s %s\n", sport, match.state.c_str(),
+                  match.homeCode.c_str(), match.awayCode.c_str(),
+                  match.statusText.c_str());
+  }
   needsRedraw = needsRedraw || beforeRender != visibleMatchKey();
 }
 
@@ -1592,9 +1635,22 @@ void loop() {
         sntp_restart();
       }
     }
-    const uint32_t pollInterval = match.state == "live" ? POLL_INTERVAL_LIVE_MS : POLL_INTERVAL_OTHER_MS;
+    uint32_t pollInterval = match.state == "live"
+        ? POLL_INTERVAL_LIVE_MS : POLL_INTERVAL_OTHER_MS;
+    if (screen == HOCKEY) {
+      const bool scheduledMatchToday = hockeyDataLoaded &&
+          match.state == "scheduled" &&
+          isCurrentLocalMatchDay(match.matchStartEpoch);
+      pollInterval = hockey_poll_logic::hockeyPollIntervalMs(
+          hockeyDataLoaded, match.state == "live", scheduledMatchToday);
+    }
+    const uint32_t elapsedSinceLastPoll = millis() - lastPoll;
+    const bool isSportPollDue = screen == HOCKEY
+        ? hockey_poll_logic::sportPollDue(lastPoll != 0,
+                                          elapsedSinceLastPoll, pollInterval)
+        : elapsedSinceLastPoll >= pollInterval;
     if (screen != HOME && !sportFetchPending && !sportFetchInFlight &&
-        millis() - lastPoll >= pollInterval) {
+        isSportPollDue) {
       lastPoll = millis();
       sportFetchPending = true;
     }

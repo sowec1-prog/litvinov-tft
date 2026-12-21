@@ -107,16 +107,21 @@ enum class WorkerBreakActivity : uint8_t {
 };
 
 constexpr WorkerBreakActivity chooseWorkerBreakActivity(uint32_t randomValue) {
-  return static_cast<WorkerBreakActivity>(1U + randomValue % 3U);
+  return (randomValue % 10U) < 2U ? WorkerBreakActivity::kSleep
+       : (randomValue % 10U) < 6U ? WorkerBreakActivity::kSmoke
+                                  : WorkerBreakActivity::kSit;
 }
 
 constexpr uint32_t workerBreakDurationMs(WorkerBreakActivity activity) {
-  return activity == WorkerBreakActivity::kSleep ? 30000U : 6000U;
+  return activity == WorkerBreakActivity::kSmoke ||
+         activity == WorkerBreakActivity::kSit ? 20000U : 0U;
 }
 
 constexpr bool workerBreakExpired(WorkerBreakActivity activity,
                                   uint32_t elapsedMs) {
-  return elapsedMs >= workerBreakDurationMs(activity);
+  return activity != WorkerBreakActivity::kSleep &&
+         activity != WorkerBreakActivity::kNone &&
+         elapsedMs >= workerBreakDurationMs(activity);
 }
 
 inline uint8_t pickVisibleSegmentSlot(ClockMasks masks, uint32_t randomValue) {

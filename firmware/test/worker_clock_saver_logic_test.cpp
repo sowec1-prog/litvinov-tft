@@ -48,19 +48,35 @@ static_assert(directTransferCompatible(0, 3),
 static_assert(!directTransferCompatible(1, 0),
               "horizontal and vertical segments must use the crate");
 
-static_assert(chooseWorkerBreakActivity(0) == WorkerBreakActivity::kSmoke,
-              "break choice zero preserves the cigarette break");
+static_assert(chooseWorkerBreakActivity(0) == WorkerBreakActivity::kSleep,
+              "the first two of ten buckets select sleep");
 static_assert(chooseWorkerBreakActivity(1) == WorkerBreakActivity::kSleep,
-              "break choice one selects sleep");
-static_assert(chooseWorkerBreakActivity(2) == WorkerBreakActivity::kSit,
-              "break choice two selects sitting");
-static_assert(chooseWorkerBreakActivity(3) == WorkerBreakActivity::kSmoke,
-              "break choices wrap evenly across all three activities");
-static_assert(workerBreakDurationMs(WorkerBreakActivity::kSmoke) == 6000,
-              "existing cigarette break duration is preserved");
-static_assert(workerBreakDurationMs(WorkerBreakActivity::kSleep) == 30000,
-              "sleep is capped at thirty seconds");
-static_assert(!workerBreakExpired(WorkerBreakActivity::kSleep, 29999),
-              "sleep remains active just before its cap");
-static_assert(workerBreakExpired(WorkerBreakActivity::kSleep, 30000),
-              "sleep ends exactly at its thirty-second cap");
+              "sleep occupies twenty percent of break choices");
+static_assert(chooseWorkerBreakActivity(2) == WorkerBreakActivity::kSmoke,
+              "smoking starts at the third bucket");
+static_assert(chooseWorkerBreakActivity(5) == WorkerBreakActivity::kSmoke,
+              "smoking occupies forty percent of break choices");
+static_assert(chooseWorkerBreakActivity(6) == WorkerBreakActivity::kSit,
+              "sitting starts after the smoking buckets");
+static_assert(chooseWorkerBreakActivity(9) == WorkerBreakActivity::kSit,
+              "sitting occupies forty percent of break choices");
+static_assert(chooseWorkerBreakActivity(10) == WorkerBreakActivity::kSleep,
+              "break choice buckets repeat every ten values");
+static_assert(workerBreakDurationMs(WorkerBreakActivity::kSmoke) == 20000,
+              "cigarette break lasts at least twenty seconds");
+static_assert(workerBreakDurationMs(WorkerBreakActivity::kSleep) == 0,
+              "sleep has no timer and waits for a minute change");
+static_assert(workerBreakDurationMs(WorkerBreakActivity::kSit) == 20000,
+              "sitting lasts at least twenty seconds");
+static_assert(!workerBreakExpired(WorkerBreakActivity::kSmoke, 19999),
+              "smoking remains active just before twenty seconds");
+static_assert(workerBreakExpired(WorkerBreakActivity::kSmoke, 20000),
+              "smoking ends at twenty seconds");
+static_assert(!workerBreakExpired(WorkerBreakActivity::kSit, 19999),
+              "sitting remains active just before twenty seconds");
+static_assert(workerBreakExpired(WorkerBreakActivity::kSit, 20000),
+              "sitting ends at twenty seconds");
+static_assert(!workerBreakExpired(WorkerBreakActivity::kSleep, 30000),
+              "sleep does not end at the former thirty-second timeout");
+static_assert(!workerBreakExpired(WorkerBreakActivity::kSleep, 3600000),
+              "sleep remains until a minute change even after an hour");

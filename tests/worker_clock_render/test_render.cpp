@@ -62,14 +62,29 @@ static void frame(Adafruit_ILI9341& actual, Adafruit_ILI9341& expected,
 }
 #if !defined(TEST_LEGACY_BASELINE)
 static_assert(worker_clock_saver::chooseWorkerBreakActivity(0) ==
-                  worker_clock_saver::WorkerBreakActivity::kSmoke,
-              "random choice zero selects the existing smoke animation");
-static_assert(worker_clock_saver::chooseWorkerBreakActivity(1) ==
+                  worker_clock_saver::WorkerBreakActivity::kSleep &&
+              worker_clock_saver::chooseWorkerBreakActivity(1) ==
                   worker_clock_saver::WorkerBreakActivity::kSleep,
-              "random choice one selects sleep");
+              "two of ten break buckets select sleep");
 static_assert(worker_clock_saver::chooseWorkerBreakActivity(2) ==
+                  worker_clock_saver::WorkerBreakActivity::kSmoke &&
+              worker_clock_saver::chooseWorkerBreakActivity(5) ==
+                  worker_clock_saver::WorkerBreakActivity::kSmoke,
+              "four of ten break buckets select smoking");
+static_assert(worker_clock_saver::chooseWorkerBreakActivity(6) ==
+                  worker_clock_saver::WorkerBreakActivity::kSit &&
+              worker_clock_saver::chooseWorkerBreakActivity(9) ==
                   worker_clock_saver::WorkerBreakActivity::kSit,
-              "random choice two selects sitting");
+              "four of ten break buckets select sitting");
+static_assert(worker_clock_saver::workerBreakDurationMs(
+                  worker_clock_saver::WorkerBreakActivity::kSmoke) == 20000,
+              "smoking remains visible for at least twenty seconds");
+static_assert(worker_clock_saver::workerBreakDurationMs(
+                  worker_clock_saver::WorkerBreakActivity::kSit) == 20000,
+              "sitting remains visible for at least twenty seconds");
+static_assert(worker_clock_saver::workerBreakDurationMs(
+                  worker_clock_saver::WorkerBreakActivity::kSleep) == 0,
+              "sleep waits for the next minute rather than a timeout");
 
 static void segmentTransferPlannerTest() {
  const worker_clock_saver::SegmentTransferPlan compatible=
@@ -297,6 +312,7 @@ static void legacyLayoutLadderPlacementTest(Adafruit_ILI9341& actual) {
 static void workerBreakTest(Adafruit_ILI9341& actual) {
  worker_clock_saver::setBreaksEnabledForTest(true);
  worker_clock_saver::reset();
+ worker_clock_saver::setBreakRandomValueForTest(2);
  actual.target=nullptr; actual.fillScreen(0x1234);
  worker_clock_saver::setSolarLocation(1000.0,0.0);
  tm t={}; t.tm_year=126; t.tm_mon=5; t.tm_mday=21; t.tm_yday=171;
@@ -318,8 +334,11 @@ static void workerBreakTest(Adafruit_ILI9341& actual) {
          "smoke remains visible during the next pause frame");
  require(actual.pixels!=firstBreakFrame,"smoke plume drifts during the pause");
  preview(actual,"preview-worker-break-1.ppm");
- now+=6000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
- require(!containsColor(actual,0xCE79),"cigarette break ends and patrol resumes");
+ now+=19649; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(containsColor(actual,0xCE79),
+         "cigarette break remains visible just before twenty seconds");
+ now+=1; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(!containsColor(actual,0xCE79),"cigarette break ends at twenty seconds");
  preview(actual,"preview-worker-after-break.ppm");
 }
 
@@ -329,9 +348,9 @@ static void workerRestActivityTest(Adafruit_ILI9341& actual) {
  tm t={}; t.tm_year=126; t.tm_yday=171; t.tm_hour=12; t.tm_min=0;
  uint32_t now=1000;
 
- // Sleep stays active for 29.999 seconds, then ends at the 30-second cap.
+ // Sleep has no wall-clock timeout; only a minute change should wake the worker.
  worker_clock_saver::reset();
- worker_clock_saver::setBreakRandomValueForTest(1);
+ worker_clock_saver::setBreakRandomValueForTest(0);
  actual.target=nullptr; actual.fillScreen(0x1234);
  worker_clock_saver::draw(actual,&t,true,now);
  now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
@@ -345,18 +364,18 @@ static void workerRestActivityTest(Adafruit_ILI9341& actual) {
          "sleeping worker lies on the ground below the clock segments");
  std::vector<uint16_t> sleepFrame(actual.pixels.begin(),actual.pixels.end());
  preview(actual,"preview-worker-sleep.ppm");
- now+=29999; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now+=120000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
  require(worker_clock_saver::workerBreakActiveForTest() &&
-         containsColor(actual,0xCE79),"sleep remains visible before its 30-second cap");
- now+=1; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
- require(!worker_clock_saver::workerBreakActiveForTest() &&
-         !containsColor(actual,0xCE79),"sleep ends at the 30-second cap with no Zzz residue");
+         containsColor(actual,0xCE79),
+         "sleep remains active without a timer while the displayed minute is unchanged");
+ require(countColorInRows(actual,0xCE79,170,184)>0,
+         "sleep remains on the ground beyond the former thirty-second timeout");
  require(actual.clears==0 && actual.blackouts==0 && actual.intermediate==0,
          "sleep frames update without clearing, blanking, or intermediate colors");
 
  // Sitting keeps the worker on a segment and animates the hanging legs.
  worker_clock_saver::reset();
- worker_clock_saver::setBreakRandomValueForTest(2);
+ worker_clock_saver::setBreakRandomValueForTest(6);
  actual.target=nullptr; actual.fillScreen(0x1234);
  now=1000; worker_clock_saver::draw(actual,&t,true,now);
  now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
@@ -372,10 +391,16 @@ static void workerRestActivityTest(Adafruit_ILI9341& actual) {
  require(actual.clears==0 && actual.blackouts==0 && actual.intermediate==0,
          "sitting frames update without flicker or intermediate colors");
  preview(actual,"preview-worker-sit-1.ppm");
+ now+=19859; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest(),
+         "sitting remains active just before twenty seconds");
+ now+=1; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(!worker_clock_saver::workerBreakActiveForTest(),
+         "sitting ends at twenty seconds");
 
  // A sit selection must not land on vertical-only digits.
  worker_clock_saver::reset();
- worker_clock_saver::setBreakRandomValueForTest(2);
+ worker_clock_saver::setBreakRandomValueForTest(6);
  actual.target=nullptr; actual.fillScreen(0x1234);
  t.tm_hour=11; t.tm_min=11; now=1000;
  worker_clock_saver::draw(actual,&t,true,now);
@@ -388,7 +413,7 @@ static void workerRestActivityTest(Adafruit_ILI9341& actual) {
 
  // The next minute cancels sleep before any further rest frame is drawn.
  worker_clock_saver::reset();
- worker_clock_saver::setBreakRandomValueForTest(1);
+ worker_clock_saver::setBreakRandomValueForTest(0);
  actual.target=nullptr; actual.fillScreen(0x1234);
  now=1000; t.tm_hour=12; t.tm_min=0; worker_clock_saver::draw(actual,&t,true,now);
  now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
@@ -415,7 +440,7 @@ static void workerRestActivityTest(Adafruit_ILI9341& actual) {
 
  // Waking from the segment also clears the old pose before moving to work.
  worker_clock_saver::reset();
- worker_clock_saver::setBreakRandomValueForTest(2);
+ worker_clock_saver::setBreakRandomValueForTest(6);
  actual.target=nullptr; actual.fillScreen(0x1234);
  t.tm_hour=12; t.tm_min=0; now=1000;
  worker_clock_saver::draw(actual,&t,true,now);
@@ -434,6 +459,29 @@ static void workerRestActivityTest(Adafruit_ILI9341& actual) {
          actual.blackouts==0 && actual.intermediate==0,
          "waking from a segment leaves no rest pixels or flicker");
  preview(actual,"preview-worker-sit-wake.ppm");
+
+ // Smoking also ends on a minute-driven segment change, before its timer.
+ worker_clock_saver::reset();
+ worker_clock_saver::setBreakRandomValueForTest(2);
+ actual.target=nullptr; actual.fillScreen(0x1234);
+ t.tm_hour=12; t.tm_min=0; now=1000;
+ worker_clock_saver::draw(actual,&t,true,now);
+ now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ now=500000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest() &&
+         worker_clock_saver::workerBreakActivityForTest()==
+             static_cast<uint8_t>(worker_clock_saver::WorkerBreakActivity::kSmoke),
+         "smoking break starts before the minute changes");
+ now+=5000; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(worker_clock_saver::workerBreakActiveForTest(),
+         "smoking remains active before its twenty-second timer");
+ t.tm_min=1; now+=140; actual.counters(); worker_clock_saver::draw(actual,&t,true,now);
+ require(!worker_clock_saver::workerBreakActiveForTest() &&
+         worker_clock_saver::workerSegmentTransitionActiveForTest() &&
+         worker_clock_saver::workerYForTest()==164.0f,
+         "minute change interrupts smoking and starts segment work immediately");
+ require(!containsColor(actual,0xCE79),
+         "minute change clears the smoke pose before moving the worker");
 }
 
 static std::vector<uint16_t> workerImageAfterIntervals(
