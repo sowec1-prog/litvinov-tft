@@ -188,6 +188,8 @@ struct MatchData {
 };
 MatchData match;
 bool hockeyDataLoaded = false;
+bool finishedHoldStarted = false;
+uint32_t finishedHoldStartedAt = 0;
 
 void persistSelectedScreen() {
   Preferences uiPreferences;
@@ -448,11 +450,19 @@ void drawAsciiCentered(const String &text, int y, uint8_t size, uint16_t color) 
 }
 
 void drawUtf8Centered(const char *text, int baseline, uint16_t color) {
-  u8g2.setFont(u8g2_font_unifont_t_latin);
+  // The latin subset omits Czech glyphs such as č, ě and ř.
+  u8g2.setFont(u8g2_font_unifont_t_extended);
   u8g2.setFontMode(1);
   u8g2.setForegroundColor(color);
-  const int x = max(0, (320 - u8g2.getUTF8Width(text)) / 2);
-  u8g2.drawUTF8(x, baseline, text);
+  String fitted(text);
+  // Cut only at UTF-8 codepoint boundaries; never draw beyond the 320px panel.
+  while (u8g2.getUTF8Width(fitted.c_str()) > 316 && fitted.length() > 0) {
+    int last = fitted.length() - 1;
+    while (last > 0 && (static_cast<uint8_t>(fitted[last]) & 0xC0) == 0x80) --last;
+    fitted.remove(last);
+  }
+  const int x = max(2, (320 - u8g2.getUTF8Width(fitted.c_str())) / 2);
+  u8g2.drawUTF8(x, baseline, fitted.c_str());
 }
 
 String clockText() {
@@ -774,7 +784,7 @@ void drawGame() {
   }
   if (screen == HOCKEY && live && !match.periodText.isEmpty())
     drawUtf8Centered(match.periodText.c_str(), 70, ILI9341_LIGHTGREY);
-  if (live && !match.statusText.isEmpty()) drawAsciiCentered(match.statusText, 77, 2, ILI9341_CYAN);
+  if (live && !match.statusText.isEmpty()) drawUtf8Centered(match.statusText.c_str(), 90, ILI9341_CYAN);
   drawTeamLogo(45, 92, match.homeLogo, match.homeCode, screen == HOCKEY ? LIME : LIT_RED);
   drawTeamLogo(215, 92, match.awayLogo, match.awayCode, ILI9341_WHITE);
   if (live || finished) {
@@ -794,15 +804,22 @@ void drawGame() {
       : ILI9341_CYAN;
   if (live) {
     if (!match.penaltyState.isEmpty()) {
-      drawUtf8Centered(match.penaltyState.c_str(), 214, ILI9341_ORANGE);
-      if (!match.penaltyPlayer.isEmpty()) drawUtf8Centered(match.penaltyPlayer.c_str(), 234, ILI9341_WHITE);
+      drawUtf8Centered(match.penaltyState.c_str(), 203, ILI9341_ORANGE);
+      if (!match.penaltyPlayer.isEmpty()) {
+        const int separator = match.penaltyPlayer.indexOf(" / ");
+        if (separator >= 0) {
+          // Both penalized players get their own line and complete UTF-8 glyphs.
+          drawUtf8Centered(match.penaltyPlayer.substring(0, separator).c_str(), 220, ILI9341_WHITE);
+          drawUtf8Centered(match.penaltyPlayer.substring(separator + 3).c_str(), 238, ILI9341_WHITE);
+        } else {
+          drawUtf8Centered(match.penaltyPlayer.c_str(), 232, ILI9341_WHITE);
+        }
+      }
     } else if (!bottomText.isEmpty()) {
-      const uint8_t bottomTextSize = periodBreak && bottomText.length() > 24 ? 1 : (bottomText.length() > 28 ? 1 : 2);
-      drawAsciiCentered(bottomText, 216, bottomTextSize, bottomColor);
+      drawUtf8Centered(bottomText.c_str(), 220, bottomColor);
     }
   } else if (!bottomText.isEmpty()) {
-    const uint8_t bottomTextSize = periodBreak && bottomText.length() > 24 ? 1 : 2;
-    drawAsciiCentered(bottomText, 202, bottomTextSize, bottomColor);
+    drawUtf8Centered(bottomText.c_str(), 217, bottomColor);
   }
   drawGoalAnimation();
   // Any tap outside < ZPET still forces an immediate API refresh; no on-screen hint.
@@ -1401,6 +1418,8 @@ void applySportFetch(const NetworkResult& result) {
   }
   const char* sport = result.requestedScreen == FOOTBALL ? "football" : "hockey";
   const String beforeRender = visibleMatchKey();
+  const bool wasFinished = match.state == "finished";
+  const String previousEventId = match.eventId;
   match.state = doc["state"] | "scheduled";
   match.competition = doc["competition"] | "";
   match.homeCode = doc["home"]["code"] |
@@ -1409,6 +1428,16 @@ void applySportFetch(const NetworkResult& result) {
   match.homeLogo = doc["home"]["logo"] | match.homeCode;
   match.awayLogo = doc["away"]["logo"] | match.awayCode;
   match.eventId = doc["event_id"] | "";
+  if (match.state == "finished") {
+    if (!finishedHoldStarted || !wasFinished ||
+        (!previousEventId.isEmpty() && match.eventId != previousEventId)) {
+      finishedHoldStarted = true;
+      finishedHoldStartedAt = millis() - hockey_poll_logic::finishedElapsedMs(
+          doc["server_epoch"] | 0LL, doc["finished_until_epoch"] | 0LL);
+    }
+  } else {
+    finishedHoldStarted = false;
+  }
   match.audioCue = doc["audio_cue"] | "";
   match.goalSide = doc["goal_side"] | "";
   match.liveEvent = doc["live_event"] | "";
@@ -1479,6 +1508,7 @@ void serviceNetworkRequests() {
 
 void openScreen(Screen next) {
   screen = next;
+  finishedHoldStarted = false;
   persistSelectedScreen();
   gameFrameDrawn = false;
   footballScoreBaselineKnown = false;
@@ -1644,11 +1674,13 @@ void loop() {
       pollInterval = hockey_poll_logic::hockeyPollIntervalMs(
           hockeyDataLoaded, match.state == "live", scheduledMatchToday);
     }
+    if (match.state == "finished") pollInterval = hockey_poll_logic::kMatchDayPollIntervalMs;
     const uint32_t elapsedSinceLastPoll = millis() - lastPoll;
-    const bool isSportPollDue = screen == HOCKEY
-        ? hockey_poll_logic::sportPollDue(lastPoll != 0,
-                                          elapsedSinceLastPoll, pollInterval)
-        : elapsedSinceLastPoll >= pollInterval;
+    const bool isSportPollDue = hockey_poll_logic::finishedPollDue(
+        match.state == "finished", finishedHoldStarted,
+        millis() - finishedHoldStartedAt, lastPoll != 0,
+        elapsedSinceLastPoll, pollInterval) &&
+        (screen == HOCKEY || elapsedSinceLastPoll >= pollInterval);
     if (screen != HOME && !sportFetchPending && !sportFetchInFlight &&
         isSportPollDue) {
       lastPoll = millis();
