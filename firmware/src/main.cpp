@@ -69,6 +69,11 @@
 
 static constexpr uint32_t POLL_INTERVAL_LIVE_MS = 5000;
 static constexpr uint32_t POLL_INTERVAL_OTHER_MS = 30000;
+static constexpr uint32_t HTTP_REQUEST_TIMEOUT_MS = 30000;
+static constexpr uint32_t WIFI_WAIT_TIMEOUT_MS = 15000;
+static constexpr uint32_t HTTP_RETRY_PAUSE_MS = 2000;
+static constexpr uint8_t HTTP_REQUEST_ATTEMPTS = 3;
+static constexpr int HTTP_WIFI_UNAVAILABLE = -100;
 static constexpr uint32_t IDLE_CLOCK_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 // V hodinovém spořiči je podsvit hlavní odběr; live obrazovka se vždy vrátí na uživatelský jas.
 // Hodinový spořič zůstává úspornější než live obrazovka, ale při 60 % je dobře čitelný i přes den.
@@ -1240,39 +1245,74 @@ void networkWorkerTask(void* parameter) {
     }
 
     NetworkResult result = {job.type, job.requestedScreen, 0, nullptr, 0};
-    HTTPClient http;
-    http.setTimeout(8000);
     String url;
-    WiFiClientSecure skyClient;
-    bool began = false;
     if (job.type == NetworkJobType::kSport) {
       const char* sport = job.requestedScreen == FOOTBALL ? "football" : "hockey";
       url = String(TFT_API_BASE_URL) + "/api/v1/sport/" + sport;
       if (job.requestedScreen == FOOTBALL) url += "?team=" TFT_FOOTBALL_TEAM_CODE;
-      began = http.begin(url);
     } else if (job.type == NetworkJobType::kSky) {
-      skyClient.setCACert(kRemoteOtaRootCa);
       url = String(TFT_API_BASE_URL) + "/api/v1/tft/sky?channel=sparta";
-      began = http.begin(skyClient, url);
     }
 
-    if (!began) {
-      result.httpStatus = -1;
-    } else {
-      result.httpStatus = http.GET();
-      if (result.httpStatus == HTTP_CODE_OK) {
-        const String body = http.getString();
-        result.bodyLength = body.length();
-        result.body = static_cast<char*>(malloc(result.bodyLength + 1));
-        if (result.body != nullptr) {
-          memcpy(result.body, body.c_str(), result.bodyLength);
-          result.body[result.bodyLength] = '\0';
-        } else {
-          result.httpStatus = -2;
-          result.bodyLength = 0;
+    for (uint8_t attempt = 1; attempt <= HTTP_REQUEST_ATTEMPTS; ++attempt) {
+      Serial.printf("[HTTP] kind=%s attempt=%u/%u wifi=%d\n",
+          job.type == NetworkJobType::kSport ? "sport" : "sky",
+          attempt, HTTP_REQUEST_ATTEMPTS, WiFi.status());
+      if (WiFi.status() != WL_CONNECTED) {
+        WiFi.reconnect();
+        const uint32_t wifiStart = millis();
+        while (WiFi.status() != WL_CONNECTED && millis() - wifiStart < WIFI_WAIT_TIMEOUT_MS)
+          vTaskDelay(pdMS_TO_TICKS(250));
+        Serial.printf("[HTTP] attempt=%u wifi=%d wait_ms=%lu result=%s\n",
+            attempt, WiFi.status(), (unsigned long)(millis() - wifiStart),
+            WiFi.status() == WL_CONNECTED ? "connected" : "wifi-unavailable");
+        if (WiFi.status() != WL_CONNECTED) {
+          result.httpStatus = HTTP_WIFI_UNAVAILABLE;
+          break;  // No HTTP request was made; retry at the next normal poll.
         }
       }
-      http.end();
+
+      HTTPClient http;
+      http.setConnectTimeout(HTTP_REQUEST_TIMEOUT_MS);
+      http.setTimeout(HTTP_REQUEST_TIMEOUT_MS);
+      WiFiClientSecure skyClient;
+      bool began = false;
+      const uint32_t requestStart = millis();
+      if (job.type == NetworkJobType::kSport) {
+        began = http.begin(url);
+      } else if (job.type == NetworkJobType::kSky) {
+        skyClient.setCACert(kRemoteOtaRootCa);
+        began = http.begin(skyClient, url);
+      }
+      result.httpStatus = began ? http.GET() : -1;
+      if (result.httpStatus == HTTP_CODE_OK) {
+        const String body = http.getString();
+        const int expectedLength = http.getSize();
+        if (body.isEmpty() || (expectedLength > 0 && body.length() < (size_t)expectedLength)) {
+          result.httpStatus = HTTPC_ERROR_READ_TIMEOUT;
+          Serial.printf("[HTTP] incomplete body bytes=%u expected=%d\n",
+              (unsigned)body.length(), expectedLength);
+        } else {
+          result.bodyLength = body.length();
+          result.body = static_cast<char*>(malloc(result.bodyLength + 1));
+          if (result.body != nullptr) {
+            memcpy(result.body, body.c_str(), result.bodyLength);
+            result.body[result.bodyLength] = '\0';
+          } else {
+            result.httpStatus = -2;
+            result.bodyLength = 0;
+          }
+        }
+      }
+      if (began) http.end();
+      const bool retryable = result.httpStatus == HTTPC_ERROR_READ_TIMEOUT ||
+          result.httpStatus == 429;
+      Serial.printf("[HTTP] attempt=%u code=%d elapsed_ms=%lu result=%s\n",
+          attempt, result.httpStatus, (unsigned long)(millis() - requestStart),
+          result.httpStatus == HTTP_CODE_OK ? "ok" :
+          retryable && attempt < HTTP_REQUEST_ATTEMPTS ? "retry" : "failed");
+      if (!retryable || attempt == HTTP_REQUEST_ATTEMPTS) break;
+      vTaskDelay(pdMS_TO_TICKS(HTTP_RETRY_PAUSE_MS));
     }
     if (xQueueSend(networkResultQueue, &result, portMAX_DELAY) != pdTRUE)
       free(result.body);
@@ -1481,7 +1521,12 @@ void processNetworkResults() {
   while (xQueueReceive(networkResultQueue, &result, 0) == pdTRUE) {
     if (result.type == NetworkJobType::kSport) {
       sportFetchInFlight = false;
-      if (result.requestedScreen == screen) applySportFetch(result);
+      if (result.httpStatus == HTTP_WIFI_UNAVAILABLE) {
+        sportFetchPending = true;
+        Serial.println("[HTTP] sport wifi unavailable; keeping current screen until reconnection");
+      } else if (result.requestedScreen == screen) {
+        applySportFetch(result);
+      }
     } else if (result.type == NetworkJobType::kSky) {
       skyFetchInFlight = false;
       skyLocationFetchSucceeded = result.httpStatus == HTTP_CODE_OK &&
