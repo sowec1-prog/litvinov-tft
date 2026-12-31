@@ -73,6 +73,8 @@ static constexpr uint32_t HTTP_REQUEST_TIMEOUT_MS = 30000;
 static constexpr uint32_t WIFI_WAIT_TIMEOUT_MS = 15000;
 static constexpr uint32_t HTTP_RETRY_PAUSE_MS = 2000;
 static constexpr uint8_t HTTP_REQUEST_ATTEMPTS = 3;
+static constexpr uint32_t kIncompleteRetryDelayMs = 5000;
+static constexpr uint8_t kIncompleteRetryMaxAttempts = 3;
 static constexpr int HTTP_WIFI_UNAVAILABLE = -100;
 static constexpr uint32_t IDLE_CLOCK_TIMEOUT_MS = 5UL * 60UL * 1000UL;
 // V hodinovém spořiči je podsvit hlavní odběr; live obrazovka se vždy vrátí na uživatelský jas.
@@ -163,6 +165,9 @@ int lastWifiStatusForLog = -1;
 bool timeSyncReported = false;
 bool sportFetchPending = false;
 bool sportFetchInFlight = false;
+bool incompleteRetryPending = false;
+uint8_t incompleteRetryAttempts = 0;
+uint32_t incompleteRetryDueAt = 0;
 bool skyFetchInFlight = false;
 uint32_t retainedMatchStartEpoch = 0;
 Screen screen = HOME;
@@ -1436,6 +1441,28 @@ String visibleMatchKey() {
       match.penaltyState + "|" + match.penaltyPlayer + "|" + String(match.scoreHome) + "|" + String(match.scoreAway) + "|" + String(match.tablePosition);
 }
 
+void resetIncompleteHockeyRetry() {
+  incompleteRetryPending = false;
+  incompleteRetryAttempts = 0;
+  incompleteRetryDueAt = 0;
+}
+
+void scheduleIncompleteHockeyRetry() {
+  if (incompleteRetryAttempts >= kIncompleteRetryMaxAttempts) {
+    incompleteRetryPending = false;
+    Serial.printf("[HTTP] hockey incomplete retry=exhausted attempts=%u\n",
+                  static_cast<unsigned>(incompleteRetryAttempts));
+    return;
+  }
+  ++incompleteRetryAttempts;
+  incompleteRetryPending = true;
+  incompleteRetryDueAt = millis() + kIncompleteRetryDelayMs;
+  Serial.printf("[HTTP] hockey incomplete retry=scheduled attempt=%u/%u delay_ms=%lu\n",
+                static_cast<unsigned>(incompleteRetryAttempts),
+                static_cast<unsigned>(kIncompleteRetryMaxAttempts),
+                static_cast<unsigned long>(kIncompleteRetryDelayMs));
+}
+
 void fetchSelectedSport() {
   if (screen != HOME) sportFetchPending = true;
 }
@@ -1513,6 +1540,12 @@ void applySportFetch(const NetworkResult& result) {
                   match.statusText.c_str());
   }
   needsRedraw = needsRedraw || beforeRender != visibleMatchKey();
+  if (result.requestedScreen == HOCKEY && match.state == "scheduled" &&
+      match.matchStartEpoch == 0 && match.statusText == "ZKUSIM ZNOVU") {
+    scheduleIncompleteHockeyRetry();
+  } else {
+    resetIncompleteHockeyRetry();
+  }
 }
 
 void processNetworkResults() {
@@ -1548,10 +1581,18 @@ void serviceNetworkRequests() {
       sportFetchPending = false;
       sportFetchInFlight = true;
     }
+  } else if (incompleteRetryPending && !sportFetchInFlight &&
+             static_cast<int32_t>(millis() - incompleteRetryDueAt) >= 0) {
+    incompleteRetryPending = false;
+    sportFetchPending = true;
+    Serial.printf("[HTTP] hockey incomplete retry=dispatch attempt=%u/%u\n",
+                  static_cast<unsigned>(incompleteRetryAttempts),
+                  static_cast<unsigned>(kIncompleteRetryMaxAttempts));
   }
 }
 
 void openScreen(Screen next) {
+  resetIncompleteHockeyRetry();
   screen = next;
   finishedHoldStarted = false;
   persistSelectedScreen();
@@ -1600,6 +1641,10 @@ void handleTouch() {
   if (clockSaverActive) {
     clockSaverActive = false;
     worker_clock_saver::reset();
+    resumeWifiAfterClock();
+    resetIncompleteHockeyRetry();
+    lastPoll = millis();
+    fetchSelectedSport();
     gameFrameDrawn = false;
     needsRedraw = true;
     return;

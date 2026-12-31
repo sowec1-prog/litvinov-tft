@@ -37,7 +37,7 @@ class HttpRecoveryTests(unittest.TestCase):
         self.assertIn('HTTP_WIFI_UNAVAILABLE', handler)
 
     def test_sparta_version_advances_without_replacing_other_profiles(self):
-        self.assertIn('TFT_FIRMWARE_VERSION=\\"1.3.41\\"', CONFIG)
+        self.assertIn('TFT_FIRMWARE_VERSION=\\"1.3.42\\"', CONFIG)
         self.assertIn('TFT_FIRMWARE_VERSION=\\"1.3.34\\"', CONFIG)
         self.assertIn('TFT_FIRMWARE_VERSION=\\"1.3.12\\"', CONFIG)
 
